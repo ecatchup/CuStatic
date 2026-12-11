@@ -5,6 +5,7 @@
  *
  * @var \BaserCore\View\BcAdminAppView $this
  * @var \CuStatic\Model\Entity\CuStaticConfig|null $config
+ * @var bool $isStale 実行中フラグが立ったまま止まっているかどうか
  */
 $this->BcAdmin->setTitle('静的HTML出力');
 ?>
@@ -27,13 +28,16 @@ $this->BcAdmin->setTitle('静的HTML出力');
 	// バックグラウンドの CLI が status=1 を立てるまで数秒かかるため、
 	// その間も「起動中…」を即時表示して無反応に見えないようにする。
 	$execPending = (bool)$this->getRequest()->getQuery('exec');
+	// 実行中かどうか。実行中フラグが立ったまま止まっているもの（stale）は実行中として扱わない
+	$isRunning = $config->status && empty($isStale);
+	$staleMessage = '前回の書き出しは途中で止まっています。もう一度実行できます。';
 	?>
 	<?= $this->BcAdminForm->create(null, ['type' => 'post', 'url' => ['action' => 'index']]) ?>
 
-	<div id="cu-static-status" style="<?= ($config->status || $execPending) ? '' : 'display:none' ?>">
+	<div id="cu-static-status" style="<?= ($isRunning || $execPending || !empty($isStale)) ? '' : 'display:none' ?>">
 		<?php // value 属性なしの progress は不確定（インジケータ流れ）表示になる。起動待ちの間はこれを使う ?>
-		<progress id="cu-static-progress" max="<?= h($config->progress_max ?: 1) ?>"<?= ($config->status && (int)$config->progress_max > 0) ? ' value="' . h($config->progress) . '"' : '' ?>></progress>
-		<div id="cu-static-status-message"><?= ($execPending && !$config->status) ? '起動中…' : '' ?></div>
+		<progress id="cu-static-progress" max="<?= h($config->progress_max ?: 1) ?>"<?= ($isRunning && (int)$config->progress_max > 0) ? ' value="' . h($config->progress) . '"' : '' ?>></progress>
+		<div id="cu-static-status-message"><?= ($execPending && !$isRunning) ? '起動中…' : (!empty($isStale) ? h($staleMessage) : '') ?></div>
 		<dl id="cu-static-times" class="cu-static-times">
 			<div><dt>開始時刻</dt><dd id="cu-static-started">-</dd></div>
 			<div><dt>終了時刻</dt><dd id="cu-static-finished">-</dd></div>
@@ -224,6 +228,8 @@ $this->BcAdmin->setTitle('静的HTML出力');
 							: '準備中（出力先の初期化・ファイルのコピーなど）… 進み具合は下のログで確認できます';
 					} else if (pending) {
 						msgEl.textContent = '起動中…';
+					} else if (Number(data.stale)) {
+						msgEl.textContent = <?= json_encode($staleMessage, JSON_UNESCAPED_UNICODE) ?>;
 					} else if (max > 0 && progress >= max) {
 						msgEl.textContent = '完了';
 					} else {

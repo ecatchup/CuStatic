@@ -1,0 +1,233 @@
+<?php
+declare(strict_types=1);
+/**
+ * CuStatic Plugin
+ *
+ * @copyright   Copyright (c) catchup (https://catchup.co.jp/)
+ * @license     MIT License
+ */
+
+namespace CuStatic\Test\TestCase\Service;
+
+use BaserCore\TestSuite\BcTestCase;
+use Cake\Core\Configure;
+use CuStatic\Service\CuStaticService;
+use RuntimeException;
+
+/**
+ * 取得に失敗したページの扱い（記録・中断・並列出力での集約・書き出し前の疎通確認）
+ */
+class CuStaticServiceFailureTest extends BcTestCase
+{
+
+    /**
+     * 応答の無い書き出し元（接続がすぐに拒否されるポート）
+     */
+    private const UNREACHABLE = 'http://127.0.0.1:9';
+
+    /**
+     * @var string
+     */
+    protected string $tmp;
+
+    /**
+     * @var array
+     */
+    protected array $configBackup = [];
+
+    public function setUp(): void
+    {
+        parent::setUp();
+        if (!defined('LOG_CU_STATIC')) {
+            define('LOG_CU_STATIC', 'cu_static');
+        }
+        $this->tmp = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'custatic_failure_' . getmypid() . DIRECTORY_SEPARATOR;
+        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck'] as $key) {
+            $this->configBackup[$key] = Configure::read('CuStatic.' . $key);
+        }
+        Configure::write('CuStatic.httpMaxAttempts', 1);
+    }
+
+    public function tearDown(): void
+    {
+        foreach ($this->configBackup as $key => $value) {
+            Configure::write('CuStatic.' . $key, $value);
+        }
+        if (is_dir($this->tmp)) {
+            exec('rm -rf ' . escapeshellarg($this->tmp));
+        }
+        parent::tearDown();
+    }
+
+    /**
+     * 取得に失敗したページは記録され、ファイルは作られない
+     */
+    public function testExportHtmlRecordsFailure(): void
+    {
+        $service = new CuStaticService();
+        $path = $this->tmp . 'about.html';
+        $service->exportHtml(self::UNREACHABLE . '/about', $path);
+        $this->assertSame([$path], $service->getFailedPaths());
+        $this->assertFileDoesNotExist($path);
+    }
+
+    /**
+     * 非公開ページ（空ファイル）は失敗として記録しない
+     */
+    public function testExportHtmlUnpublishedIsNotFailure(): void
+    {
+        $service = new CuStaticService();
+        $path = $this->tmp . 'secret.html';
+        $service->exportHtml(self::UNREACHABLE . '/secret', $path, false);
+        $this->assertSame([], $service->getFailedPaths());
+        $this->assertFileExists($path);
+    }
+
+    /**
+     * 失敗が設定の件数続いたら、残りは取得せずに失敗として記録する
+     */
+    public function testRunJobsAbortsAfterConsecutiveFailures(): void
+    {
+        Configure::write('CuStatic.abortAfterConsecutiveFailures', 2);
+        $service = new CuStaticService();
+        $jobs = $this->makeJobs(5);
+        $done = [];
+        $failed = [];
+        $this->execPrivateMethod($service, 'runJobs', [
+            $jobs,
+            function (int $index) use (&$done) {
+                $done[] = $index;
+            },
+            function (string $path) use (&$failed) {
+                $failed[] = $path;
+            },
+        ]);
+        // 取得したのは 2 件だけ（完了の通知も 2 件）
+        $this->assertSame([0, 1], $done);
+        // 5 件すべてが失敗として記録される
+        $paths = array_column($jobs, 'path');
+        $this->assertSame($paths, $service->getFailedPaths());
+        $this->assertSame($paths, $failed);
+    }
+
+    /**
+     * 0 を設定すると中断しない
+     */
+    public function testRunJobsDoesNotAbortWhenDisabled(): void
+    {
+        Configure::write('CuStatic.abortAfterConsecutiveFailures', 0);
+        $service = new CuStaticService();
+        $done = [];
+        $this->execPrivateMethod($service, 'runJobs', [
+            $this->makeJobs(3),
+            function (int $index) use (&$done) {
+                $done[] = $index;
+            },
+        ]);
+        $this->assertSame([0, 1, 2], $done);
+        $this->assertCount(3, $service->getFailedPaths());
+    }
+
+    /**
+     * 並列出力では、子プロセスで失敗したページと、異常終了した子プロセスの未処理分を親に集める
+     */
+    public function testExportParallelCollectsFailures(): void
+    {
+        if (!function_exists('pcntl_fork')) {
+            $this->markTestSkipped('pcntl が使えない環境です。');
+        }
+        Configure::write('CuStatic.abortAfterConsecutiveFailures', 0);
+        // ok_* は成功、ng_* は失敗、crash_* では子プロセスが異常終了する
+        $service = new class extends CuStaticService {
+            public function exportHtml(string $url, string $path, bool $publish = true): void
+            {
+                $name = basename($path);
+                if (str_starts_with($name, 'crash_')) {
+                    // 異常終了（メモリ不足・強制終了など）の代わり。後始末をさせずにすぐ終わる
+                    posix_kill(getmypid(), SIGKILL);
+                }
+                if (str_starts_with($name, 'ng_')) {
+                    $this->failedPaths[] = $path;
+                    return;
+                }
+                // 2 つのワーカーが同時に作ることがあるので、作れなかったときは既にあればよい
+                if (!is_dir(dirname($path)) && !@mkdir(dirname($path), 0777, true) && !is_dir(dirname($path))) {
+                    throw new \RuntimeException('出力先を作れません: ' . dirname($path));
+                }
+                file_put_contents($path, 'ok');
+            }
+        };
+        $names = [
+            // ワーカー 0
+            'ok_1.html', 'ng_1.html', 'ok_2.html',
+            // ワーカー 1（2 件目で異常終了するので、2・3 件目は処理されない）
+            'ok_3.html', 'crash_1.html', 'ok_4.html',
+        ];
+        $jobs = [];
+        foreach ($names as $name) {
+            $jobs[] = ['url' => self::UNREACHABLE . '/' . $name, 'path' => $this->tmp . $name, 'publish' => true];
+        }
+        $service->exportParallel($jobs, 2);
+
+        $failed = $service->getFailedPaths();
+        sort($failed);
+        $expected = [$this->tmp . 'crash_1.html', $this->tmp . 'ng_1.html', $this->tmp . 'ok_4.html'];
+        sort($expected);
+        $this->assertSame($expected, $failed);
+        $this->assertFileExists($this->tmp . 'ok_3.html');
+    }
+
+    /**
+     * 失敗したページを含む差分キューだけを返す
+     */
+    public function testFindQueueIdsWithFailedPaths(): void
+    {
+        $service = new CuStaticService();
+        $itemPaths = [
+            10 => ['/export/about.html'],
+            11 => ['/export/news/index.html', '/export/news/page/2.html'],
+            12 => ['/export/service.html'],
+        ];
+        $ids = $this->execPrivateMethod($service, 'findQueueIdsWithFailedPaths', [$itemPaths, ['/export/news/page/2.html', '/export/other.html']]);
+        $this->assertSame([11], $ids);
+    }
+
+    /**
+     * 書き出し元に届かなければ、例外で中断する
+     */
+    public function testAssertSourceReachableThrows(): void
+    {
+        Configure::write('CuStatic.preflightCheck', true);
+        $service = new CuStaticService();
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('書き出し元のサイトに接続できないため中断しました');
+        $this->execPrivateMethod($service, 'assertSourceReachable', [self::UNREACHABLE]);
+    }
+
+    /**
+     * preflightCheck を false にすると確かめない
+     */
+    public function testAssertSourceReachableCanBeDisabled(): void
+    {
+        Configure::write('CuStatic.preflightCheck', false);
+        $service = new CuStaticService();
+        $this->execPrivateMethod($service, 'assertSourceReachable', [self::UNREACHABLE]);
+        $this->assertTrue(true);
+    }
+
+    /**
+     * 応答の無い書き出し元のジョブを作る
+     *
+     * @param int $count
+     * @return array
+     */
+    private function makeJobs(int $count): array
+    {
+        $jobs = [];
+        for ($i = 1; $i <= $count; $i++) {
+            $jobs[] = ['url' => self::UNREACHABLE . '/page' . $i, 'path' => $this->tmp . 'page' . $i . '.html', 'publish' => true];
+        }
+        return $jobs;
+    }
+
+}

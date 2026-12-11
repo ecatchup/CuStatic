@@ -47,9 +47,16 @@ class CuStaticsController extends CuStaticAppController
                 return $this->redirect(['action' => 'config']);
             }
 
-            if ($config->status) {
+            // 実行中の判定は CLI（CuStaticService::export()）と共通。
+            // 開始から lockTimeout を超えて止まっている書き出しは、ここから再実行できる
+            // （起動した CLI がロックを引き継ぐ）。
+            $configsTable = $this->fetchTable('CuStatic.CuStaticConfigs');
+            if ($configsTable->isRunning($config)) {
                 $this->BcMessage->setError('現在処理中です。しばらくお待ちください。');
                 return $this->redirect(['action' => 'index']);
+            }
+            if ($configsTable->isStale($config)) {
+                Log::write('info', '[export] 前回の書き出しが止まっているため、管理画面から再実行します。', ['scope' => ['cu_static']]);
             }
 
             // 実行モード（main=全件 / diff=差分）。差分は CuStatic.cronEnabled が有効な場合のみ許可。
@@ -95,6 +102,8 @@ class CuStaticsController extends CuStaticAppController
         $configService = $this->getService(CuStaticConfigServiceInterface::class);
         $config = $configService->getConfig();
         $this->set('config', $config);
+        // 実行中フラグが立ったまま止まっている（stale）かどうか。画面では実行中として扱わない
+        $this->set('isStale', $config ? $this->fetchTable('CuStatic.CuStaticConfigs')->isStale($config) : false);
 
         return null;
     }
@@ -215,8 +224,12 @@ class CuStaticsController extends CuStaticAppController
             $elapsed = max(0, $endTs - $started->getTimestamp());
         }
 
+        // status は「実行中かどうか」。実行中フラグが立ったまま lockTimeout を超えて止まっているものは
+        // 実行中として扱わず（0）、stale=1 で画面に「止まっています」と出す。
+        $stale = $config && $this->fetchTable('CuStatic.CuStaticConfigs')->isStale($config);
         $result = [
-            'status' => $config ? (int) $config->status : 0,
+            'status' => $config && !$stale ? (int) $config->status : 0,
+            'stale' => $stale ? 1 : 0,
             'progress' => $config ? (int) $config->progress : 0,
             'progress_max' => $config ? (int) $config->progress_max : 0,
             'started' => $started ? $started->format('Y-m-d H:i:s') : '',
