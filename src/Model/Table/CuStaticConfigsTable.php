@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace CuStatic\Model\Table;
 
 use ArrayObject;
+use Cake\Core\Configure;
 use Cake\Event\EventInterface;
 use BaserCore\Model\Table\AppTable;
 use Cake\Validation\Validator;
@@ -152,6 +153,39 @@ class CuStaticConfigsTable extends AppTable
         }
 
         return (bool) $this->updateAll($fields, ['id' => $id]);
+    }
+
+    /**
+     * 書き出しが実行中かどうか
+     *
+     * 実行中フラグ（status）が立っていても、開始から `CuStatic.lockTimeout` 秒を超えたものは
+     * 異常終了で取り残されたロック（stale）とみなし、実行中ではないと判定する。
+     * CLI の書き出しと管理画面の実行ボタンで同じ基準を使うため、判定はここにまとめる。
+     *
+     * @param object $config cu_static_configs のエンティティ
+     * @param int|null $now 判定の基準時刻（省略時は現在時刻）
+     * @return bool
+     */
+    public function isRunning(object $config, ?int $now = null): bool
+    {
+        if (empty($config->status)) {
+            return false;
+        }
+        $lockTimeout = (int) (Configure::read('CuStatic.lockTimeout') ?? 3600);
+        $startedTs = $config->started ? $config->started->getTimestamp() : 0;
+        return $startedTs && (($now ?? time()) - $startedTs) < $lockTimeout;
+    }
+
+    /**
+     * 実行中フラグが立ったまま止まっているかどうか（stale）
+     *
+     * @param object $config cu_static_configs のエンティティ
+     * @param int|null $now 判定の基準時刻（省略時は現在時刻）
+     * @return bool
+     */
+    public function isStale(object $config, ?int $now = null): bool
+    {
+        return !empty($config->status) && !$this->isRunning($config, $now);
     }
 
 }

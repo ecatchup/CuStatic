@@ -102,6 +102,12 @@ class CuStaticCommand extends Command
         try {
             $result = $this->CuStaticService->export($options);
             if ($result) {
+                // 取得に失敗したページが残った回は、cron の監視で気づけるよう失敗(1)で終える
+                $failed = count($this->CuStaticService->getFailedPaths());
+                if ($failed) {
+                    $io->error(sprintf('[CuStatic] 取得に失敗したページが %d 件あります。ログを確認してください。', $failed));
+                    return self::CODE_ERROR;
+                }
                 $io->success('[CuStatic] 完了');
                 return self::CODE_SUCCESS;
             }

@@ -70,12 +70,15 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 | `CuStatic.types` | `Page` / `ContentFolder` / `BlogContent` / `CustomContent` / `ContentLink` | 書き出し対象のコンテンツ種別。`ContentLink`（コンテンツリンク）は、動的サイトが返すリンク先へ移動するページを固定ページと同じ名前で書き出す（出力対象の「固定ページ」の設定に従う） |
 | `CuStatic.plugins` | `BaserCore` / `BcBlog` / `BcBurgerEditor` / `BcCustomContent` / `BcFront` | `webroot` コピー対象のプラグイン（無効・未導入のものはスキップ） |
 | `CuStatic.httpMaxAttempts` | `3` | HTML取得の最大試行回数（5xx・接続エラー時にリトライ。1でリトライなし） |
+| `CuStatic.preflightCheck` | `true` | 書き出しの前に、書き出し元のサイト（トップページ）に届くかを確かめる。届かなければ出力先を空にしたり差分キューを処理したりせずに中断する（終了コード 1）。差分出力では処理する差分があるときだけ確かめる |
+| `CuStatic.abortAfterConsecutiveFailures` | `20` | 取得の失敗がこの件数続いたら、Web サーバ等が止まっているとみなして残りの書き出しを中断する（並列出力ではワーカーごと。0 で中断しない） |
+| `CuStatic.skipCommandsOnFailure` | `true` | 取得に失敗したページがある回は、書き出し後コマンドを実行しない（欠けたサイトをデプロイ・公開しないため） |
 | `CuStatic.chunkSize` | `1000` | ブログ投稿集計時のチャンク件数（大量投稿時のメモリ抑制） |
 | `CuStatic.rsyncCommand` | `''`（PHP でコピー） | アセット（css・js・img・files・プラグインの webroot）のコピーに使う rsync コマンド（例: `rsync -a --delete`）。すべてのコピーに同じ指定が効くので、`files` の一部だけを除外するときはルート固定（`--exclude=/basercms/`）で書く。管理画面からは登録できない |
 | `CuStatic.exportEmptyArchives` | `[]` | 記事が 0 件でも一覧（1ページ目）を書き出すアーカイブの種類（`category`・`tag`・`author`）。動的サイトでは記事の無いカテゴリ・タグ・著者も「記事がありません」の一覧が開くため、テーマで記事の有無に関係なく並べている場合は指定するとリンク切れにならない（例 `['category', 'tag']`）。タグは全タグ、著者は利用できるユーザー全員が対象。日付別は対象外（記事の無い日付が決まらないため） |
 | `CuStatic.copyRootFiles` | `true` | 全件出力で、webroot 直下のファイル・フォルダ（favicon・robots.txt・ads.txt・PDF 等）も出力先へコピーする。css・js・img・files、プラグインのアセット（シンボリックリンク・有効なプラグイン名のフォルダ）、PHP のファイル、`.` で始まるもの（`.htaccess` 等）、`web.config` はコピーしない |
 | `CuStatic.rootExclude` | `[]` | webroot 直下でコピーしないものの名前（例: `['sitemap.xml']`） |
-| `CuStatic.lockTimeout` | `3600` | 実行ロックの有効期限（秒）。開始からこの秒数を超えた実行中フラグは stale として次回実行が奪取 |
+| `CuStatic.lockTimeout` | `3600` | 実行ロックの有効期限（秒）。開始からこの秒数を超えた実行中フラグは stale として次回実行が奪取。管理画面の実行ボタンも同じ基準で、止まっている書き出しを再実行できる |
 | `CuStatic.linkStyle` | `html` | 内部リンク・canonical・RSS のURLの書き方。`html` は `/about.html`・`/company/index.html`、`pretty` は `/about`・`/company/`（ページ送りは `/news/index/page-2`）。出力ファイルの配置は同じ。Cloudflare Workers Static Assets・Pages など、拡張子なしのURLで `.html` を返すホスティングでは `pretty` にすると公開URLを動的サイトと同じに保てる |
 | `CuStatic.redirects` | `[]` | 全件出力で、出力先に書き出すリダイレクト（`元のURL => 先のURL`、301）。Cloudflare Workers Static Assets・Pages、Netlify の `_redirects` の形式（1行に「元 先 301」）で書く。`.htaccess` の Redirect・RewriteRule のうち URL が決まっているものを写す。空なら書き出さない。アドオンは `CuStatic.afterExport` で同じファイルに行を足せる |
 | `CuStatic.redirectsFile` | `_redirects` | リダイレクトの一覧のファイル名（出力先の直下） |

@@ -63,4 +63,11 @@ interface CuStaticServiceInterface
      */
     public function getBaseUrl(string $configBaseUrl = ''): string;
 
+    /**
+     * 直近の書き出しで取得・保存に失敗したページの出力先パスを返す
+     *
+     * @return array<int, string>
+     */
+    public function getFailedPaths(): array;
+
 }

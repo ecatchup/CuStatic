@@ -103,6 +103,15 @@ class CuStaticService implements CuStaticServiceInterface
     protected ?CuStaticCommandRunner $commandRunner = null;
 
     /**
+     * 直近の書き出しで取得・保存に失敗したページの出力先パス
+     *
+     * 並列出力では子プロセスが記録した分を親プロセスが集めてここへ入れる。
+     *
+     * @var array<int, string>
+     */
+    protected array $failedPaths = [];
+
+    /**
      * Constructor
      */
     public function __construct()
@@ -134,13 +143,12 @@ class CuStaticService implements CuStaticServiceInterface
 
         // 二重起動防止（ロック期限つき）。実行中でも started から lockTimeout を超えていれば
         // 異常終了で取り残された stale ロックとみなして奪取する。期限内なら安全にスキップする。
-        if ($config->status) {
-            $lockTimeout = (int) (Configure::read('CuStatic.lockTimeout') ?? 3600);
-            $startedTs = $config->started ? $config->started->getTimestamp() : 0;
-            if ($startedTs && (time() - $startedTs) < $lockTimeout) {
-                $this->writeLog('[export] 既に実行中のためスキップします。');
-                return false;
-            }
+        // 判定は管理画面の実行ボタンと共通（CuStaticConfigsTable::isRunning()）。
+        if ($this->CuStaticConfigs->isRunning($config)) {
+            $this->writeLog('[export] 既に実行中のためスキップします。');
+            return false;
+        }
+        if ($this->CuStaticConfigs->isStale($config)) {
             $this->writeLog('[export] 前回ロックが古い（stale）ため奪取して再開します。');
         }
 
@@ -158,6 +166,7 @@ class CuStaticService implements CuStaticServiceInterface
             // ログ用モードラベル（全件 / 差分）。exportHtml など子プロセスのログにも付与する。
             $this->modeLabel = $options['all'] ? 'all' : 'diff';
             $deleteCount = 0;
+            $this->failedPaths = [];
 
             $this->writeLog(sprintf('[export][%s] 開始 exportPath=%s baseUrl=%s', $this->modeLabel, $exportPath, $baseUrl));
 
@@ -165,9 +174,13 @@ class CuStaticService implements CuStaticServiceInterface
             $siteIds = $options['siteIds'] ?? $this->getActiveSiteIds();
             $diffClearIds = [];
             $diffExpireIds = [];
+            $diffItemPaths = [];
 
             if ($options['all']) {
                 // 全件モード: 出力先を初期化し、アセットをコピー
+                // 書き出し元のサイトに届くかを、出力先を空にする前に確かめる
+                // （Web サーバの停止・メンテナンス中に、静的サイトを空にしてしまわないため）
+                $this->assertSourceReachable($baseUrl);
                 if (is_dir($exportPath)) {
                     // 破壊的削除の前に、アプリ本体・webroot 等の重要ディレクトリを指していないか検証する
                     $this->assertSafeExportPath($exportPath);
@@ -198,6 +211,12 @@ class CuStaticService implements CuStaticServiceInterface
                     $this->syncUploadFiles($exportPath);
                 }
                 $plan = $this->buildDiffPlan($siteIds, $targetConfig, $exportPath, $baseUrl);
+                // 処理するものがあるときだけ、ファイルを消したりキューを処理したりする前に
+                // 書き出し元のサイトに届くかを確かめる（毎分の cron で毎回トップを取得しないため）。
+                // 届かなければ例外で中断し、差分キューはそのまま次回に残る。
+                if ($plan['jobs'] || $plan['deletePaths']) {
+                    $this->assertSourceReachable($baseUrl);
+                }
                 $planDeleteCount = count($plan['deletePaths']);
                 if ($planDeleteCount) {
                     $this->writeLog(sprintf('[export][%s] 削除対象=%d 件', $this->modeLabel, $planDeleteCount));
@@ -210,6 +229,7 @@ class CuStaticService implements CuStaticServiceInterface
                 $jobs = $plan['jobs'];
                 $diffClearIds = $plan['clearIds'];
                 $diffExpireIds = $plan['expireIds'];
+                $diffItemPaths = $plan['itemPaths'];
             }
 
             $progressMax = count($jobs);
@@ -251,14 +271,28 @@ class CuStaticService implements CuStaticServiceInterface
                     $progress->set($done);
                 });
             } else {
-                foreach ($jobs as $i => $job) {
-                    $this->exportHtml($job['url'], $job['path'], $job['publish']);
-                    $progress->set($i + 1);
-                }
+                $this->runJobs($jobs, function (int $index) use ($progress) {
+                    $progress->set($index + 1);
+                });
+            }
+
+            $this->failedPaths = array_values(array_unique($this->failedPaths));
+            $failedCount = count($this->failedPaths);
+            if ($failedCount) {
+                $this->writeLog(sprintf('[export][%s] 取得に失敗したページ=%d 件', $this->modeLabel, $failedCount));
             }
 
             // 差分モードは処理済みキューのみ削除（未来公開の保留行はキューに残す）
             if (!$options['all']) {
+                // 取得に失敗したページを含むキューは消さずに残し、次回の差分出力で再実行する
+                if ($failedCount) {
+                    $keepIds = $this->findQueueIdsWithFailedPaths($diffItemPaths, $this->failedPaths);
+                    if ($keepIds) {
+                        $diffClearIds = array_values(array_diff($diffClearIds, $keepIds));
+                        $diffExpireIds = array_values(array_diff($diffExpireIds, $keepIds));
+                        $this->writeLog(sprintf('[export][%s] 取得に失敗したページの差分キュー %d 件を残します（次回の差分出力で再実行します）', $this->modeLabel, count($keepIds)));
+                    }
+                }
                 if (!empty($diffClearIds)) {
                     $this->CuStaticContents->deleteAll(['id IN' => $diffClearIds]);
                 }
@@ -268,7 +302,7 @@ class CuStaticService implements CuStaticServiceInterface
                 }
             }
 
-            $this->writeLog(sprintf('[export][%s] 完了（出力 %d 件 / 削除 %d 件）', $this->modeLabel, $progressMax, $deleteCount));
+            $this->writeLog(sprintf('[export][%s] 完了（出力 %d 件 / 失敗 %d 件 / 削除 %d 件）', $this->modeLabel, $progressMax - $failedCount, $failedCount, $deleteCount));
 
             // 出力完了フック。アドオンは追加ファイルの書き出し等の後処理に利用できる。
             // $progress->reserve()/advance() で追加処理も進捗バーへ反映できる。
@@ -281,20 +315,29 @@ class CuStaticService implements CuStaticServiceInterface
                 'progress' => $progress,
                 'jobCount' => $coreJobCount,
                 'deleteCount' => $deleteCount,
+                // 取得に失敗したページの件数。デプロイ等を行うアドオンは、0 でなければ見送る判断に使える
+                'failedCount' => $failedCount,
             ]);
 
             // 書き出し後コマンド（CDN キャッシュ削除・デプロイ等）。アドオンの afterExport 処理
             // （git デプロイ等）の完了後に実行する。失敗しても書き出し自体は成功扱いとする。
             // jobCount はアドオン追加分を含めた件数にする。本体に変更が無くても、アドオンが
             // 書き出したページ（独自ルートのページ等）があればデプロイを飛ばさないため。
-            $this->runAfterExportCommands([
-                'exportPath' => $exportPath,
-                'mode' => $this->modeLabel,
-                'jobCount' => count($jobs),
-                'deleteCount' => $deleteCount,
-                'publicUrl' => rtrim((string) ($config->public_url ?? ''), '/'),
-                'baseUrl' => $baseUrl,
-            ], $progress);
+            // 取得に失敗したページがある回は、欠けたサイトを公開しないよう実行しない（設定で変更可）。
+            if ($failedCount && (Configure::read('CuStatic.skipCommandsOnFailure') ?? true)) {
+                if (CuStaticCommandRunner::getCommands()) {
+                    $this->writeLog(sprintf('[export][%s] 取得に失敗したページがあるため、書き出し後コマンドを実行しません。', $this->modeLabel));
+                }
+            } else {
+                $this->runAfterExportCommands([
+                    'exportPath' => $exportPath,
+                    'mode' => $this->modeLabel,
+                    'jobCount' => count($jobs),
+                    'deleteCount' => $deleteCount,
+                    'publicUrl' => rtrim((string) ($config->public_url ?? ''), '/'),
+                    'baseUrl' => $baseUrl,
+                ], $progress);
+            }
         } catch (\Throwable $e) {
             $this->writeLog(sprintf('[export][%s] エラー: %s', $this->modeLabel, $e->getMessage()));
             $this->CuStaticConfigs->updateStatus($config->id, false);
@@ -303,6 +346,120 @@ class CuStaticService implements CuStaticServiceInterface
 
         $this->CuStaticConfigs->updateStatus($config->id, false);
         return true;
+    }
+
+    /**
+     * 直近の書き出しで取得・保存に失敗したページの出力先パスを返す
+     *
+     * @return array<int, string>
+     */
+    public function getFailedPaths(): array
+    {
+        return $this->failedPaths;
+    }
+
+    /**
+     * 書き出し元のサイトに届くかを確かめる
+     *
+     * トップページを取得し、接続できない・5xx が続く場合は例外を投げて書き出しを中断する。
+     * 4xx・3xx はサーバが応答しているため通す（トップが非公開・リダイレクトのサイトもあるため）。
+     * 設定 `CuStatic.preflightCheck` が false の場合は確かめない。
+     *
+     * @param string $baseUrl
+     * @return void
+     * @throws RuntimeException 届かない場合
+     */
+    protected function assertSourceReachable(string $baseUrl): void
+    {
+        if (!(Configure::read('CuStatic.preflightCheck') ?? true)) {
+            return;
+        }
+        $url = rtrim($baseUrl, '/') . '/';
+        $maxAttempts = max(1, (int) (Configure::read('CuStatic.httpMaxAttempts') ?? 3));
+        $client = new Client(['ssl_verify_peer' => false, 'ssl_verify_peer_name' => false, 'ssl_verify_host' => false]);
+        $lastError = '';
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            try {
+                $status = $client->get($url)->getStatusCode();
+                if ($status < 500) {
+                    return;
+                }
+                $lastError = 'HTTP ' . $status;
+            } catch (\Throwable $e) {
+                $lastError = $e->getMessage();
+            }
+            if ($attempt < $maxAttempts) {
+                usleep(300000);
+            }
+        }
+        throw new RuntimeException(sprintf('書き出し元のサイトに接続できないため中断しました（出力先・差分キューは変更していません）: %s（%s）', $url, $lastError));
+    }
+
+    /**
+     * ジョブを順に書き出す
+     *
+     * 失敗したページは $this->failedPaths に記録する。失敗が `CuStatic.abortAfterConsecutiveFailures`
+     * 件続いたら、Web サーバ等が止まっているとみなして残りを処理せず、すべて失敗として記録する
+     * （止まっているサーバに全ページを何度も問い合わせ続けないため）。
+     *
+     * @param array $jobs [['url' => string, 'path' => string, 'publish' => bool], ...]
+     * @param callable|null $onDone 1件処理するごとに、ジョブの添字(int)を受け取る
+     * @param callable|null $onFailed 失敗したページの出力先パス(string)を受け取る
+     * @return void
+     */
+    protected function runJobs(array $jobs, ?callable $onDone = null, ?callable $onFailed = null): void
+    {
+        $limit = max(0, (int) (Configure::read('CuStatic.abortAfterConsecutiveFailures') ?? 20));
+        $consecutive = 0;
+        $jobs = array_values($jobs);
+        foreach ($jobs as $index => $job) {
+            $before = count($this->failedPaths);
+            $this->exportHtml($job['url'], $job['path'], $job['publish']);
+            if (count($this->failedPaths) > $before) {
+                $consecutive++;
+                if ($onFailed) {
+                    $onFailed($job['path']);
+                }
+            } else {
+                $consecutive = 0;
+            }
+            if ($onDone) {
+                $onDone($index);
+            }
+            if ($limit && $consecutive >= $limit) {
+                $rest = array_slice($jobs, $index + 1);
+                $this->writeLog(sprintf('[export][%s] 取得の失敗が %d 件続いたため、残り %d 件の書き出しを中断します。', $this->modeLabel, $consecutive, count($rest)));
+                foreach ($rest as $restJob) {
+                    $this->failedPaths[] = $restJob['path'];
+                    if ($onFailed) {
+                        $onFailed($restJob['path']);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /**
+     * 取得に失敗したページを含む差分キューの ID を返す
+     *
+     * @param array<int, array<int, string>> $itemPaths キューID => そのキューで書き出すページの出力先パス
+     * @param array<int, string> $failedPaths 失敗したページの出力先パス
+     * @return array<int, int>
+     */
+    protected function findQueueIdsWithFailedPaths(array $itemPaths, array $failedPaths): array
+    {
+        $failed = array_flip($failedPaths);
+        $ids = [];
+        foreach ($itemPaths as $id => $paths) {
+            foreach ($paths as $path) {
+                if (isset($failed[$path])) {
+                    $ids[] = $id;
+                    break;
+                }
+            }
+        }
+        return $ids;
     }
 
     /**
@@ -350,6 +507,7 @@ class CuStaticService implements CuStaticServiceInterface
         // 競合（mkdir 失敗＝他ワーカーが先に作成）を許容する。作成後も存在しなければ失敗として扱う。
         if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
             $this->writeLog(sprintf('[exportHtml][%s] ディレクトリ作成失敗: %s', $this->modeLabel, $dir));
+            $this->failedPaths[] = $path;
             return;
         }
 
@@ -392,7 +550,9 @@ class CuStaticService implements CuStaticServiceInterface
         }
 
         // リトライ上限。一時障害で誤った白紙ページを残さないよう空ファイルは作成せず、失敗としてログに残す。
+        // 失敗したページは記録し、差分キューを残す・書き出し後コマンドを止める等の判断に使う。
         $this->writeLog(sprintf('[exportHtml][%s] 取得失敗（%d回試行, %s）: %s', $this->modeLabel, $maxAttempts, $lastError, $url));
+        $this->failedPaths[] = $path;
     }
 
     /**
@@ -567,6 +727,9 @@ class CuStaticService implements CuStaticServiceInterface
      * 進捗は一時ファイル（完了ジョブ1件につき1ファイル）で親プロセスに集計し、
      * $onProgress コールバック経由で呼び出し元へ完了件数を通知する。
      *
+     * 子プロセスで取得に失敗したページは一時ファイルで親プロセスへ伝え、$this->failedPaths に集める。
+     * 子プロセスが異常終了した場合は、完了の印が無いジョブを失敗として扱う。
+     *
      * @param array $jobs
      * @param int $workers
      * @param callable|null $onProgress 完了件数(int)を受け取る進捗コールバック
@@ -581,12 +744,15 @@ class CuStaticService implements CuStaticServiceInterface
 
         $chunks = array_chunk($jobs, (int) ceil($total / $workers));
 
-        // 進捗集計用の一時ディレクトリ（子が完了ジョブ1件につき1ファイルを作成）
-        $progressDir = null;
-        if ($onProgress !== null) {
-            $progressDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cu_static_progress_' . getmypid();
-            if (!is_dir($progressDir)) {
-                mkdir($progressDir, 0700, true);
+        // 子プロセスとの受け渡し用の一時ディレクトリ
+        //  - progress: 完了ジョブ1件につき1ファイル（進捗の集計と、異常終了した子の未処理ジョブの検出に使う）
+        //  - failed: 子プロセスごとに、取得に失敗したページの出力先パスを1行ずつ追記する
+        $workDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'cu_static_progress_' . getmypid();
+        $progressDir = $workDir . DIRECTORY_SEPARATOR . 'progress';
+        $failedDir = $workDir . DIRECTORY_SEPARATOR . 'failed';
+        foreach ([$progressDir, $failedDir] as $dir) {
+            if (!is_dir($dir)) {
+                mkdir($dir, 0700, true);
             }
         }
 
@@ -603,12 +769,17 @@ class CuStaticService implements CuStaticServiceInterface
             if ($pid === 0) {
                 // 子プロセス: DB再接続して担当チャンクを処理
                 \Cake\Datasource\ConnectionManager::get('default')->getDriver()->connect();
-                foreach ($chunk as $jobIndex => $job) {
-                    $this->exportHtml($job['url'], $job['path'], $job['publish']);
-                    if ($progressDir !== null) {
+                $failedFile = $failedDir . DIRECTORY_SEPARATOR . $chunkIndex;
+                $this->runJobs(
+                    $chunk,
+                    function (int $jobIndex) use ($progressDir, $chunkIndex) {
                         touch($progressDir . DIRECTORY_SEPARATOR . $chunkIndex . '_' . $jobIndex);
+                    },
+                    function (string $path) use ($failedFile) {
+                        // 途中で異常終了しても、それまでの失敗が親に伝わるよう1件ずつ追記する
+                        file_put_contents($failedFile, $path . "\n", FILE_APPEND | LOCK_EX);
                     }
-                }
+                );
                 exit(0);
             }
 
@@ -618,12 +789,40 @@ class CuStaticService implements CuStaticServiceInterface
         // 親プロセス: 自身のDB接続を張り直す（子とは別コネクション）
         \Cake\Datasource\ConnectionManager::get('default')->getDriver()->connect();
 
-        if ($progressDir !== null) {
-            $this->waitWithProgress($pids, $progressDir, $total, $onProgress);
-            $this->deleteDirectory($progressDir);
-        } else {
-            foreach ($pids as $pid) {
-                pcntl_waitpid($pid, $status);
+        $this->waitWithProgress($pids, $progressDir, $total, $onProgress ?? function (int $done) {
+        });
+        $this->collectParallelFailures($chunks, $progressDir, $failedDir);
+        $this->deleteDirectory($workDir);
+    }
+
+    /**
+     * 並列出力の子プロセスが失敗したページを集めて $this->failedPaths に加える
+     *
+     * 子プロセスが記録した失敗に加え、完了の印が無いジョブ（子プロセスが異常終了した等）も失敗とする。
+     *
+     * @param array $chunks 子プロセスごとのジョブ
+     * @param string $progressDir 完了の印のディレクトリ
+     * @param string $failedDir 失敗の記録のディレクトリ
+     * @return void
+     */
+    private function collectParallelFailures(array $chunks, string $progressDir, string $failedDir): void
+    {
+        foreach ($chunks as $chunkIndex => $chunk) {
+            $failedFile = $failedDir . DIRECTORY_SEPARATOR . $chunkIndex;
+            $recorded = is_file($failedFile) ? (file($failedFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) : [];
+            foreach ($recorded as $path) {
+                $this->failedPaths[] = $path;
+            }
+            $recorded = array_flip($recorded);
+            $missing = 0;
+            foreach (array_values($chunk) as $jobIndex => $job) {
+                if (!isset($recorded[$job['path']]) && !is_file($progressDir . DIRECTORY_SEPARATOR . $chunkIndex . '_' . $jobIndex)) {
+                    $this->failedPaths[] = $job['path'];
+                    $missing++;
+                }
+            }
+            if ($missing) {
+                $this->writeLog(sprintf('[export][%s] 処理されなかったジョブ %d 件を失敗として扱います（ワーカー %d）', $this->modeLabel, $missing, $chunkIndex));
             }
         }
     }
@@ -1069,7 +1268,7 @@ class CuStaticService implements CuStaticServiceInterface
      * @param array $targetConfig
      * @param string $exportPath
      * @param string $baseUrl
-     * @return array{jobs:array, deletePaths:array<int,string>, clearIds:array<int,int>}
+     * @return array{jobs:array, deletePaths:array<int,string>, clearIds:array<int,int>, expireIds:array<int,int>, itemPaths:array<int,array<int,string>>} itemPaths はキューID => そのキューで書き出すページの出力先パス
      */
     private function buildDiffPlan(array $siteIds, array $targetConfig, string $exportPath, string $baseUrl): array
     {
@@ -1077,6 +1276,7 @@ class CuStaticService implements CuStaticServiceInterface
         $deletePaths = [];
         $clearIds = [];
         $expireIds = [];
+        $itemPaths = [];
 
         $queued = $this->CuStaticContents->find()
             ->where(['site_id IN' => $siteIds])
@@ -1130,8 +1330,12 @@ class CuStaticService implements CuStaticServiceInterface
                 continue;
             }
 
-            // live → 再生成ジョブ
-            $this->addDiffJobsForItem($item, $targetConfig, $exportPath, $baseUrl, $jobs);
+            // live → 再生成ジョブ。キューごとに書き出すページを覚えておき、
+            // 取得に失敗したページがあればそのキューを消さずに残す（次回の差分出力で再実行）
+            $itemJobs = [];
+            $this->addDiffJobsForItem($item, $targetConfig, $exportPath, $baseUrl, $itemJobs);
+            $jobs = array_merge($jobs, $itemJobs);
+            $itemPaths[$item->id] = array_keys($itemJobs);
             if ($publish['futureEnd']) {
                 // 公開終了が未来 → 生成後は expire に遷移させ、終了到来まで保持（次回以降は再生成せず削除だけ判定）
                 $expireIds[] = $item->id;
@@ -1152,6 +1356,7 @@ class CuStaticService implements CuStaticServiceInterface
             'deletePaths' => array_values(array_unique($deletePaths)),
             'clearIds' => $clearIds,
             'expireIds' => $expireIds,
+            'itemPaths' => $itemPaths,
         ];
     }
 
