@@ -42,7 +42,7 @@ class CuStaticServiceFailureTest extends BcTestCase
             define('LOG_CU_STATIC', 'cu_static');
         }
         $this->tmp = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'custatic_failure_' . getmypid() . DIRECTORY_SEPARATOR;
-        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck'] as $key) {
+        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck', 'retryFailedPages', 'retryWait'] as $key) {
             $this->configBackup[$key] = Configure::read('CuStatic.' . $key);
         }
         Configure::write('CuStatic.httpMaxAttempts', 1);
@@ -213,6 +213,115 @@ class CuStaticServiceFailureTest extends BcTestCase
         $service = new CuStaticService();
         $this->execPrivateMethod($service, 'assertSourceReachable', [self::UNREACHABLE]);
         $this->assertTrue(true);
+    }
+
+    /**
+     * 失敗したページだけを、待ってから取得し直す。取得できたページは失敗から外れる
+     */
+    public function testRetryFailedJobs(): void
+    {
+        Configure::write('CuStatic.retryFailedPages', 1);
+        Configure::write('CuStatic.retryWait', 30);
+        $service = $this->makeRetryService(true);
+        $jobs = $this->makeNamedJobs(['ok.html', 'flaky.html', 'ng.html']);
+        $this->execPrivateMethod($service, 'runJobs', [$jobs]);
+        $this->assertCount(2, $service->getFailedPaths());
+
+        $this->execPrivateMethod($service, 'retryFailedJobs', [$jobs, self::UNREACHABLE]);
+
+        // 取得し直したのは失敗した 2 件だけ。flaky は 2 回目で取得できる
+        $this->assertSame(['ok.html' => 1, 'flaky.html' => 2, 'ng.html' => 2], $service->calls);
+        $this->assertSame([30], $service->sleeps);
+        $this->assertSame([$this->tmp . 'ng.html'], $service->getFailedPaths());
+        $this->assertFileExists($this->tmp . 'flaky.html');
+    }
+
+    /**
+     * 書き出し元に届かないときは、取得し直さない
+     */
+    public function testRetryFailedJobsSkipsWhenUnreachable(): void
+    {
+        Configure::write('CuStatic.retryFailedPages', 1);
+        $service = $this->makeRetryService(false);
+        $jobs = $this->makeNamedJobs(['flaky.html']);
+        $this->execPrivateMethod($service, 'runJobs', [$jobs]);
+
+        $this->execPrivateMethod($service, 'retryFailedJobs', [$jobs, self::UNREACHABLE]);
+
+        $this->assertSame(['flaky.html' => 1], $service->calls);
+        $this->assertSame([$this->tmp . 'flaky.html'], $service->getFailedPaths());
+    }
+
+    /**
+     * retryFailedPages を 0 にすると取得し直さない
+     */
+    public function testRetryFailedJobsCanBeDisabled(): void
+    {
+        Configure::write('CuStatic.retryFailedPages', 0);
+        $service = $this->makeRetryService(true);
+        $jobs = $this->makeNamedJobs(['flaky.html']);
+        $this->execPrivateMethod($service, 'runJobs', [$jobs]);
+
+        $this->execPrivateMethod($service, 'retryFailedJobs', [$jobs, self::UNREACHABLE]);
+
+        $this->assertSame(['flaky.html' => 1], $service->calls);
+        $this->assertSame([], $service->sleeps);
+    }
+
+    /**
+     * 取得し直しのテスト用のサービス
+     *
+     * flaky_* は 1 回目だけ失敗、ng_* はいつも失敗、ほかは成功する。待ち時間と疎通確認は差し替える。
+     *
+     * @param bool $reachable 書き出し元に届くものとするか
+     * @return CuStaticService
+     */
+    private function makeRetryService(bool $reachable): CuStaticService
+    {
+        return new class ($reachable) extends CuStaticService {
+            public array $calls = [];
+            public array $sleeps = [];
+
+            public function __construct(private bool $reachable)
+            {
+                parent::__construct();
+            }
+
+            public function exportHtml(string $url, string $path, bool $publish = true): void
+            {
+                $name = basename($path);
+                $this->calls[$name] = ($this->calls[$name] ?? 0) + 1;
+                if (str_starts_with($name, 'ng') || (str_starts_with($name, 'flaky') && $this->calls[$name] === 1)) {
+                    $this->failedPaths[] = $path;
+                    return;
+                }
+                if (!is_dir(dirname($path))) {
+                    mkdir(dirname($path), 0777, true);
+                }
+                file_put_contents($path, 'ok');
+            }
+
+            protected function sleepSeconds(int $seconds): void
+            {
+                $this->sleeps[] = $seconds;
+            }
+
+            protected function checkSourceReachable(string $baseUrl): ?string
+            {
+                return $this->reachable ? null : '接続できません';
+            }
+        };
+    }
+
+    /**
+     * 名前を指定してジョブを作る
+     *
+     * @param array<int, string> $names
+     * @return array
+     */
+    private function makeNamedJobs(array $names): array
+    {
+        return array_map(fn(string $name) => ['url' => self::UNREACHABLE . '/' . $name, 'path' => $this->tmp . $name, 'publish' => true], $names);
     }
 
     /**

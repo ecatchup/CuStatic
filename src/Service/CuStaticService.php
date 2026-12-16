@@ -65,6 +65,11 @@ class CuStaticService implements CuStaticServiceInterface
     protected $CuStaticContents;
 
     /**
+     * @var \CuStatic\Model\Table\CuStaticRetriesTable
+     */
+    protected $CuStaticRetries;
+
+    /**
      * @var \BaserCore\Model\Table\ContentsTable
      */
     protected $Contents;
@@ -118,6 +123,7 @@ class CuStaticService implements CuStaticServiceInterface
     {
         $this->CuStaticConfigs = TableRegistry::getTableLocator()->get('CuStatic.CuStaticConfigs');
         $this->CuStaticContents = TableRegistry::getTableLocator()->get('CuStatic.CuStaticContents');
+        $this->CuStaticRetries = TableRegistry::getTableLocator()->get('CuStatic.CuStaticRetries');
         $this->Contents = TableRegistry::getTableLocator()->get('BaserCore.Contents');
         $this->Sites = TableRegistry::getTableLocator()->get('BaserCore.Sites');
     }
@@ -175,6 +181,7 @@ class CuStaticService implements CuStaticServiceInterface
             $diffClearIds = [];
             $diffExpireIds = [];
             $diffItemPaths = [];
+            $carriedJobs = [];
 
             if ($options['all']) {
                 // 全件モード: 出力先を初期化し、アセットをコピー
@@ -211,6 +218,13 @@ class CuStaticService implements CuStaticServiceInterface
                     $this->syncUploadFiles($exportPath);
                 }
                 $plan = $this->buildDiffPlan($siteIds, $targetConfig, $exportPath, $baseUrl);
+                // 前回までの書き出しで取得できなかったページ（全件出力の失敗など）も、この回で取得し直す
+                $carriedJobs = $this->loadCarriedOverJobs($exportPath);
+                if ($carriedJobs) {
+                    $planJobs = array_column($plan['jobs'], null, 'path');
+                    $plan['jobs'] = array_values($planJobs + $carriedJobs);
+                    $this->writeLog(sprintf('[export][%s] 前回までに取得できなかったページ %d 件を取得し直します', $this->modeLabel, count($carriedJobs)));
+                }
                 // 処理するものがあるときだけ、ファイルを消したりキューを処理したりする前に
                 // 書き出し元のサイトに届くかを確かめる（毎分の cron で毎回トップを取得しないため）。
                 // 届かなければ例外で中断し、差分キューはそのまま次回に残る。
@@ -276,11 +290,19 @@ class CuStaticService implements CuStaticServiceInterface
                 });
             }
 
+            // 取得に失敗したページだけを、少し待ってから取得し直す（一時的な不調で欠けたページを、この回のうちに埋める）
             $this->failedPaths = array_values(array_unique($this->failedPaths));
+            $this->retryFailedJobs($jobs, $baseUrl, $workers);
+
             $failedCount = count($this->failedPaths);
             if ($failedCount) {
                 $this->writeLog(sprintf('[export][%s] 取得に失敗したページ=%d 件', $this->modeLabel, $failedCount));
             }
+
+            // 取得できなかったページを、次の差分出力へ持ち越す。
+            // 全件出力はすべてのページ、差分出力は持ち越して取得し直したページの結果を記録する
+            // （差分キューから書き出したページは、失敗するとキューが残るため記録しない）
+            $this->recordCarryOver($options['all'] ? $jobs : array_values($carriedJobs), (bool) $options['all']);
 
             // 差分モードは処理済みキューのみ削除（未来公開の保留行はキューに残す）
             if (!$options['all']) {
@@ -371,8 +393,24 @@ class CuStaticService implements CuStaticServiceInterface
      */
     protected function assertSourceReachable(string $baseUrl): void
     {
+        $error = $this->checkSourceReachable($baseUrl);
+        if ($error !== null) {
+            throw new RuntimeException(sprintf('書き出し元のサイトに接続できないため中断しました（出力先・差分キューは変更していません）: %s（%s）', rtrim($baseUrl, '/') . '/', $error));
+        }
+    }
+
+    /**
+     * 書き出し元のサイト（トップページ）に届くかを確かめ、届かない理由を返す
+     *
+     * 設定 `CuStatic.preflightCheck` が false の場合は確かめずに届くものとする。
+     *
+     * @param string $baseUrl
+     * @return string|null 届く場合は null、届かない場合は理由
+     */
+    protected function checkSourceReachable(string $baseUrl): ?string
+    {
         if (!(Configure::read('CuStatic.preflightCheck') ?? true)) {
-            return;
+            return null;
         }
         $url = rtrim($baseUrl, '/') . '/';
         $maxAttempts = max(1, (int) (Configure::read('CuStatic.httpMaxAttempts') ?? 3));
@@ -382,7 +420,7 @@ class CuStaticService implements CuStaticServiceInterface
             try {
                 $status = $client->get($url)->getStatusCode();
                 if ($status < 500) {
-                    return;
+                    return null;
                 }
                 $lastError = 'HTTP ' . $status;
             } catch (\Throwable $e) {
@@ -392,7 +430,119 @@ class CuStaticService implements CuStaticServiceInterface
                 usleep(300000);
             }
         }
-        throw new RuntimeException(sprintf('書き出し元のサイトに接続できないため中断しました（出力先・差分キューは変更していません）: %s（%s）', $url, $lastError));
+        return $lastError;
+    }
+
+    /**
+     * 取得に失敗したページだけを、少し待ってから取得し直す
+     *
+     * 設定 `CuStatic.retryFailedPages` の回数だけ、`CuStatic.retryWait` 秒待ってから取得し直す。
+     * 取得し直す前に書き出し元のサイトに届くかを確かめ、届かなければ取得し直さない
+     * （止まっているサーバに問い合わせ続けないため）。取得できたページは $this->failedPaths から外れる。
+     *
+     * @param array $jobs この回のすべてのジョブ
+     * @param string $baseUrl
+     * @param int $workers 並列ワーカー数（1 以下なら順に取得する）
+     * @return void
+     */
+    protected function retryFailedJobs(array $jobs, string $baseUrl, int $workers = 1): void
+    {
+        $passes = max(0, (int) (Configure::read('CuStatic.retryFailedPages') ?? 1));
+        $wait = max(0, (int) (Configure::read('CuStatic.retryWait') ?? 30));
+        $jobsByPath = array_column($jobs, null, 'path');
+
+        for ($pass = 1; $pass <= $passes && $this->failedPaths; $pass++) {
+            $failed = array_values(array_unique($this->failedPaths));
+            $retryJobs = array_values(array_intersect_key($jobsByPath, array_flip($failed)));
+            if (!$retryJobs) {
+                return;
+            }
+            $this->writeLog(sprintf('[export][%s] 取得に失敗したページ %d 件を、%d 秒後に取得し直します（%d 回目）', $this->modeLabel, count($retryJobs), $wait, $pass));
+            $this->sleepSeconds($wait);
+            $error = $this->checkSourceReachable($baseUrl);
+            if ($error !== null) {
+                $this->writeLog(sprintf('[export][%s] 書き出し元のサイトに接続できないため、取得し直しません（%s）', $this->modeLabel, $error));
+                return;
+            }
+
+            // ジョブの無い失敗（取得し直せないもの）は失敗のまま残し、取得し直す分だけ数え直す
+            $this->failedPaths = array_values(array_diff($failed, array_column($retryJobs, 'path')));
+            $before = count($this->failedPaths);
+            if ($workers > 1 && function_exists('pcntl_fork')) {
+                $this->exportParallel($retryJobs, $workers);
+            } else {
+                $this->runJobs($retryJobs);
+            }
+            $this->failedPaths = array_values(array_unique($this->failedPaths));
+            $stillFailed = count($this->failedPaths) - $before;
+            $this->writeLog(sprintf('[export][%s] 取得し直した結果（成功 %d 件 / 失敗 %d 件）', $this->modeLabel, count($retryJobs) - $stillFailed, $stillFailed));
+        }
+    }
+
+    /**
+     * 指定の秒数だけ待つ（テストで差し替えられるよう分けている）
+     *
+     * @param int $seconds
+     * @return void
+     */
+    protected function sleepSeconds(int $seconds): void
+    {
+        if ($seconds > 0) {
+            sleep($seconds);
+        }
+    }
+
+    /**
+     * 前回までの書き出しで取得できなかったページを、ジョブの形で返す
+     *
+     * 設定 `CuStatic.retryMaxRuns` が 0 の場合や、表が無い場合（プラグインの更新前）は返さない。
+     *
+     * @param string $exportPath
+     * @return array<string, array{url: string, path: string, publish: bool}> 出力先パス => ジョブ
+     */
+    protected function loadCarriedOverJobs(string $exportPath): array
+    {
+        if ((int) (Configure::read('CuStatic.retryMaxRuns') ?? 5) <= 0) {
+            return [];
+        }
+        try {
+            return $this->CuStaticRetries->findJobs($exportPath);
+        } catch (\Throwable $e) {
+            $this->writeLog(sprintf('[export][%s] 取得し直すページを読めませんでした（プラグインの更新が済んでいない可能性があります）: %s', $this->modeLabel, $e->getMessage()));
+            return [];
+        }
+    }
+
+    /**
+     * 取得できなかったページを、次の差分出力へ持ち越すために記録する
+     *
+     * 失敗が設定 `CuStatic.retryMaxRuns` の回数に達したページは、取り直しをやめてログに残す。
+     * 記録に失敗しても書き出し自体は止めない。
+     *
+     * @param array $jobs 記録の対象とするジョブ
+     * @param bool $full 全件出力かどうか
+     * @return void
+     */
+    protected function recordCarryOver(array $jobs, bool $full): void
+    {
+        $maxRuns = (int) (Configure::read('CuStatic.retryMaxRuns') ?? 5);
+        if ($maxRuns <= 0 || (!$full && !$jobs)) {
+            return;
+        }
+        try {
+            $givenUp = $this->CuStaticRetries->record($jobs, $this->failedPaths, $maxRuns, $full);
+        } catch (\Throwable $e) {
+            $this->writeLog(sprintf('[export][%s] 取得できなかったページを記録できませんでした（プラグインの更新が済んでいない可能性があります）: %s', $this->modeLabel, $e->getMessage()));
+            return;
+        }
+        foreach ($givenUp as $path) {
+            $this->writeLog(sprintf('[export][%s] %d 回続けて取得できなかったため、取り直しをやめます: %s', $this->modeLabel, $maxRuns, $path));
+        }
+        $failedTracked = array_intersect($this->failedPaths, array_column($jobs, 'path'));
+        $carried = count(array_unique($failedTracked)) - count($givenUp);
+        if ($carried > 0) {
+            $this->writeLog(sprintf('[export][%s] 取得できなかったページ %d 件を、次の差分出力で取得し直します', $this->modeLabel, $carried));
+        }
     }
 
     /**

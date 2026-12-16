@@ -72,6 +72,9 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 | `CuStatic.httpMaxAttempts` | `3` | HTML取得の最大試行回数（5xx・接続エラー時にリトライ。1でリトライなし） |
 | `CuStatic.preflightCheck` | `true` | 書き出しの前に、書き出し元のサイト（トップページ）に届くかを確かめる。届かなければ出力先を空にしたり差分キューを処理したりせずに中断する（終了コード 1）。差分出力では処理する差分があるときだけ確かめる |
 | `CuStatic.abortAfterConsecutiveFailures` | `20` | 取得の失敗がこの件数続いたら、Web サーバ等が止まっているとみなして残りの書き出しを中断する（並列出力ではワーカーごと。0 で中断しない） |
+| `CuStatic.retryFailedPages` | `1` | 取得に失敗したページを、その回の最後に取得し直す回数（0 で取得し直さない）。取得し直す前に書き出し元のサイトに届くかを確かめ、届かなければ取得し直さない |
+| `CuStatic.retryWait` | `30` | 取得し直すまでに待つ秒数 |
+| `CuStatic.retryMaxRuns` | `5` | 取得し直しても取得できなかったページを次の差分出力へ持ち越し、失敗がこの回数続いたら取り直しをやめる（0 で持ち越さない） |
 | `CuStatic.skipCommandsOnFailure` | `true` | 取得に失敗したページがある回は、書き出し後コマンドを実行しない（欠けたサイトをデプロイ・公開しないため） |
 | `CuStatic.chunkSize` | `1000` | ブログ投稿集計時のチャンク件数（大量投稿時のメモリ抑制） |
 | `CuStatic.rsyncCommand` | `''`（PHP でコピー） | アセット（css・js・img・files・プラグインの webroot）のコピーに使う rsync コマンド（例: `rsync -a --delete`）。すべてのコピーに同じ指定が効くので、`files` の一部だけを除外するときはルート固定（`--exclude=/basercms/`）で書く。管理画面からは登録できない |

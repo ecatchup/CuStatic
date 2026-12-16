@@ -36,6 +36,7 @@ class CuStaticTablesPrefixTest extends BcTestCase
         return [
             ['CuStatic.CuStaticConfigs', 'cu_static_configs'],
             ['CuStatic.CuStaticContents', 'cu_static_contents'],
+            ['CuStatic.CuStaticRetries', 'cu_static_retries'],
         ];
     }
 
