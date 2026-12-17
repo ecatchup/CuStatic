@@ -55,6 +55,14 @@ $config = [
         // 失敗がこの回数続いたページは、取り直しをやめてログに残す（0 で持ち越さない）。
         // 差分キューから書き出したページは、失敗するとキューが残るため、この数え方の対象外
         'retryMaxRuns' => 5,
+        // 書き出しがうまくいかなかったとき・復旧したときに実行するコマンド（書き出し後コマンドと同じ形。詳細は docs/advanced.md）。
+        // 環境変数 CU_STATIC_RESULT（failed / error / stale / recovered）・CU_STATIC_MESSAGE・CU_STATIC_FAILED_COUNT を渡す
+        'notifyCommands' => [],
+        // 書き出しがうまくいかなかったとき・復旧したときに知らせるメールアドレス（配列。空なら送らない）。
+        // サイト基本設定のメールの設定で送る。DB やメールサーバが止まっていると送れないため、notifyCommands との併用を勧める
+        'notifyEmails' => [],
+        // 同じ結果が続く間は、この秒数に1回だけ知らせる（毎分の差分出力で知らせ続けないため）
+        'notifyInterval' => 3600,
         // 取得に失敗したページがある回は、書き出し後コマンド（afterExportCommands）を実行しない。
         // 欠けたサイトをデプロイ・公開しないため
         'skipCommandsOnFailure' => true,

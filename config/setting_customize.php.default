@@ -70,6 +70,24 @@ $customize_config = [
 
         // 書き出し後コマンドの既定タイムアウト（秒）
         // 'afterExportCommandTimeout' => 300,
+
+        // 書き出しがうまくいかなかったとき・復旧したときに実行するコマンド（書き出し後コマンドと同じ形）
+        // 環境変数 CU_STATIC_RESULT（failed / error / stale / recovered）・CU_STATIC_MESSAGE・CU_STATIC_FAILED_COUNT が渡される
+        // 'notifyCommands' => [
+        //     // Slack の Incoming Webhook へ送る（URL は .env で SLACK_WEBHOOK_URL に設定する）
+        //     [
+        //         'label' => 'Slack 通知',
+        //         // メッセージに " や改行が入っても壊れないよう、JSON は PHP で作る
+        //         'command' => "php -r 'echo json_encode([\"text\" => \"[CuStatic] \" . getenv(\"CU_STATIC_RESULT\") . \": \" . getenv(\"CU_STATIC_MESSAGE\")]);'"
+        //             . ' | curl -fsS -X POST -H "Content-Type: application/json" --data @- "$SLACK_WEBHOOK_URL"',
+        //     ],
+        // ],
+
+        // 書き出しがうまくいかなかったとき・復旧したときに知らせるメールアドレス
+        // 'notifyEmails' => ['admin@example.com'],
+
+        // 同じ結果が続く間に知らせる間隔（秒）
+        // 'notifyInterval' => 3600,
     ],
 
     // 管理画面メニューのカスタマイズ例

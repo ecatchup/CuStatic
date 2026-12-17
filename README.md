@@ -88,6 +88,9 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 | `CuStatic.rewritePublicUrl` | `true` | 公開URL設定時に、出力内容の取得元URLを公開URLへ書き換えるか |
 | `CuStatic.afterExportCommands` | `[]` | 書き出し完了後に実行するコマンド（CDN キャッシュ削除・デプロイ等）。詳細は [応用機能](docs/advanced.md#書き出し後コマンド) |
 | `CuStatic.afterExportCommandTimeout` | `300` | 書き出し後コマンドの既定タイムアウト（秒） |
+| `CuStatic.notifyCommands` | `[]` | 書き出しがうまくいかなかったとき・復旧したときに実行するコマンド（Slack への送信等）。詳細は [応用機能](docs/advanced.md#うまくいかなかったときの通知) |
+| `CuStatic.notifyEmails` | `[]` | 書き出しがうまくいかなかったとき・復旧したときに知らせるメールアドレス（空なら送らない） |
+| `CuStatic.notifyInterval` | `3600` | 同じ結果が続く間は、この秒数に1回だけ知らせる |
 | `CuStatic.phpBinary` | `null`（自動検出） | バックグラウンド実行に使う CLI PHP バイナリのパス。PATH 上の `php` が別バージョン（OS 標準の古い PHP 等）のサーバでは明示的に指定する（例: `/opt/remi/php85/root/bin/php`） |
 
 ## Thanks

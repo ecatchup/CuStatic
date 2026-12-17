@@ -108,6 +108,13 @@ class CuStaticService implements CuStaticServiceInterface
     protected ?CuStaticCommandRunner $commandRunner = null;
 
     /**
+     * 通知クラス（テストで差し替え可能）
+     *
+     * @var CuStaticNotifier|null
+     */
+    protected ?CuStaticNotifier $notifier = null;
+
+    /**
      * 直近の書き出しで取得・保存に失敗したページの出力先パス
      *
      * 並列出力では子プロセスが記録した分を親プロセスが集めてここへ入れる。
@@ -154,8 +161,22 @@ class CuStaticService implements CuStaticServiceInterface
             $this->writeLog('[export] 既に実行中のためスキップします。');
             return false;
         }
+        // ログ用モードラベル（全件 / 差分）。exportHtml など子プロセスのログにも付与する。
+        $this->modeLabel = $options['all'] ? 'all' : 'diff';
+        // 通知に渡す情報（書き出し元・出力先は設定の値をそのまま使う）
+        $notifyContext = [
+            'mode' => $this->modeLabel,
+            'exportPath' => (string) $config->export_path,
+            'baseUrl' => (string) $config->base_url,
+            'publicUrl' => rtrim((string) ($config->public_url ?? ''), '/'),
+        ];
         if ($this->CuStaticConfigs->isStale($config)) {
             $this->writeLog('[export] 前回ロックが古い（stale）ため奪取して再開します。');
+            $this->getNotifier()->notifyProblem('stale', sprintf(
+                '前回の書き出し（%s 開始）が途中で止まったままでした。この回の%s出力が引き継ぎます。止まった回が全件出力だった場合は、全件出力をやり直してください。',
+                $config->started ? $config->started->format('Y-m-d H:i') : '開始日時不明',
+                $options['all'] ? '全件' : '差分'
+            ), $notifyContext);
         }
 
         $this->CuStaticConfigs->updateStatus($config->id, true);
@@ -169,8 +190,7 @@ class CuStaticService implements CuStaticServiceInterface
             $workers = (int) $options['workers'];
             $this->configureUrlRewrite($baseUrl, (string) ($config->public_url ?? ''));
 
-            // ログ用モードラベル（全件 / 差分）。exportHtml など子プロセスのログにも付与する。
-            $this->modeLabel = $options['all'] ? 'all' : 'diff';
+            $notifyContext['baseUrl'] = $baseUrl;
             $deleteCount = 0;
             $this->failedPaths = [];
 
@@ -360,14 +380,49 @@ class CuStaticService implements CuStaticServiceInterface
                     'baseUrl' => $baseUrl,
                 ], $progress);
             }
+
+            // うまくいかなかったこと・復旧したことを知らせる（設定 notifyCommands / notifyEmails）。
+            // 差分で何もしなかった回は、書き出し元に届くかを確かめていないため、復旧とはみなさない
+            if ($failedCount) {
+                $this->getNotifier()->notifyProblem('failed', sprintf('取得できなかったページが %d 件あります。', $failedCount), $notifyContext + ['failedPaths' => $this->failedPaths]);
+            } elseif ($options['all'] || $progressMax || $deleteCount) {
+                $this->getNotifier()->notifySuccess($notifyContext);
+            }
         } catch (\Throwable $e) {
             $this->writeLog(sprintf('[export][%s] エラー: %s', $this->modeLabel, $e->getMessage()));
+            // DB が止まっていると下の updateStatus も失敗するため、先に知らせる
+            try {
+                $this->getNotifier()->notifyProblem('error', $e->getMessage(), $notifyContext);
+            } catch (\Throwable $notifyError) {
+                $this->writeLog(sprintf('[notify] 通知できませんでした: %s', $notifyError->getMessage()));
+            }
             $this->CuStaticConfigs->updateStatus($config->id, false);
             throw $e;
         }
 
         $this->CuStaticConfigs->updateStatus($config->id, false);
         return true;
+    }
+
+    /**
+     * 通知クラスを返す
+     *
+     * @return CuStaticNotifier
+     */
+    protected function getNotifier(): CuStaticNotifier
+    {
+        return $this->notifier ??= new CuStaticNotifier();
+    }
+
+    /**
+     * 通知クラスを設定する（テストで差し替え可能）
+     *
+     * @param CuStaticNotifier $notifier
+     * @return void
+     */
+    public function setNotifier(CuStaticNotifier $notifier): void
+    {
+        $this->notifier = $notifier;
     }
 
     /**

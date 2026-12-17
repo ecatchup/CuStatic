@@ -36,6 +36,23 @@ class CuStaticCommandRunner
     private const OUTPUT_LIMIT = 10000;
 
     /**
+     * ログに付ける名前（書き出し後コマンドと通知コマンドを見分けるため）
+     *
+     * @var string
+     */
+    protected string $logTag;
+
+    /**
+     * Constructor
+     *
+     * @param string $logTag ログに付ける名前
+     */
+    public function __construct(string $logTag = 'afterExportCommand')
+    {
+        $this->logTag = $logTag;
+    }
+
+    /**
      * 設定 `CuStatic.afterExportCommands` を正規化して返す
      *
      * 各要素は文字列（コマンドのみ）または配列:
@@ -123,7 +140,7 @@ class CuStaticCommandRunner
                 continue;
             }
             if ($noChange && $command['skipIfNoChange']) {
-                $this->log('info', sprintf('[afterExportCommand] 変更がないためスキップ: %s', $command['label']));
+                $this->log('info', sprintf('[' . $this->logTag . '] 変更がないためスキップ: %s', $command['label']));
                 continue;
             }
             $targets[] = $command;
@@ -150,7 +167,7 @@ class CuStaticCommandRunner
         $stopped = false;
         foreach ($targets as $command) {
             if ($stopped) {
-                $this->log('info', sprintf('[afterExportCommand] 前のコマンドが失敗したため実行しません: %s', $command['label']));
+                $this->log('info', sprintf('[' . $this->logTag . '] 前のコマンドが失敗したため実行しません: %s', $command['label']));
                 $results[] = ['label' => $command['label'], 'skipped' => true];
                 if ($progress) {
                     $progress->advance();
@@ -194,11 +211,11 @@ class CuStaticCommandRunner
         ];
 
         if ($cwd === '' || !is_dir($cwd)) {
-            $this->log('error', sprintf('[afterExportCommand] 作業ディレクトリが存在しません（%s）: %s', $cwd, $label));
+            $this->log('error', sprintf('[' . $this->logTag . '] 作業ディレクトリが存在しません（%s）: %s', $cwd, $label));
             return $result;
         }
 
-        $this->log('info', sprintf('[afterExportCommand] 実行開始: %s', $label));
+        $this->log('info', sprintf('[' . $this->logTag . '] 実行開始: %s', $label));
         $start = microtime(true);
 
         $processEnv = array_merge(getenv() ?: [], array_map('strval', $command['env']), $env);
@@ -210,7 +227,7 @@ class CuStaticCommandRunner
             $processEnv
         );
         if (!is_resource($process)) {
-            $this->log('error', sprintf('[afterExportCommand] 起動に失敗しました: %s', $label));
+            $this->log('error', sprintf('[' . $this->logTag . '] 起動に失敗しました: %s', $label));
             return $result;
         }
 
@@ -263,18 +280,18 @@ class CuStaticCommandRunner
         $result['stderr'] = self::truncate($result['stderr']);
 
         if ($result['timedOut']) {
-            $this->log('error', sprintf('[afterExportCommand] タイムアウト（%d秒）のため停止しました: %s', $command['timeout'], $label));
+            $this->log('error', sprintf('[' . $this->logTag . '] タイムアウト（%d秒）のため停止しました: %s', $command['timeout'], $label));
         } else {
             $this->log(
                 $result['success'] ? 'info' : 'error',
-                sprintf('[afterExportCommand] %s（exit=%d, %.2f秒）: %s', $result['success'] ? '完了' : '失敗', $exitCode, $result['seconds'], $label)
+                sprintf('[' . $this->logTag . '] %s（exit=%d, %.2f秒）: %s', $result['success'] ? '完了' : '失敗', $exitCode, $result['seconds'], $label)
             );
         }
         if (trim($result['stdout']) !== '') {
-            $this->log('info', '[afterExportCommand] stdout: ' . trim($result['stdout']));
+            $this->log('info', '[' . $this->logTag . '] stdout: ' . trim($result['stdout']));
         }
         if (trim($result['stderr']) !== '') {
-            $this->log($result['success'] ? 'info' : 'error', '[afterExportCommand] stderr: ' . trim($result['stderr']));
+            $this->log($result['success'] ? 'info' : 'error', '[' . $this->logTag . '] stderr: ' . trim($result['stderr']));
         }
 
         return $result;
