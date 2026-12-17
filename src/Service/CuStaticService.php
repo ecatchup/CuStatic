@@ -154,8 +154,8 @@ class CuStaticService implements CuStaticServiceInterface
             throw new RuntimeException('CuStatic設定が存在しません。管理画面から設定を保存してください。');
         }
 
-        // 二重起動防止（ロック期限つき）。実行中でも started から lockTimeout を超えていれば
-        // 異常終了で取り残された stale ロックとみなして奪取する。期限内なら安全にスキップする。
+        // 二重起動防止。実行中でも、始めたプロセスがもう無いか、lockTimeout を超えて進んでいなければ
+        // 異常終了で取り残された stale ロックとみなして奪取する。それ以外は安全にスキップする。
         // 判定は管理画面の実行ボタンと共通（CuStaticConfigsTable::isRunning()）。
         if ($this->CuStaticConfigs->isRunning($config)) {
             $this->writeLog('[export] 既に実行中のためスキップします。');

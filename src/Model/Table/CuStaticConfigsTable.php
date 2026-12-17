@@ -125,17 +125,20 @@ class CuStaticConfigsTable extends AppTable
      */
     public function updateProgress(int $id, int $progress, int $progressMax): bool
     {
-        return (bool) $this->updateAll(
-            ['progress' => $progress, 'progress_max' => $progressMax],
-            ['id' => $id]
-        );
+        $fields = ['progress' => $progress, 'progress_max' => $progressMax];
+        // 進捗を書くたびに、最後に進んだ日時（止まったかの判定に使う）も更新する
+        if ($this->hasLockOwnerColumns()) {
+            $fields['heartbeat'] = new \Cake\I18n\DateTime();
+        }
+        return (bool) $this->updateAll($fields, ['id' => $id]);
     }
 
     /**
      * 実行フラグを設定する
      *
      * 開始時（$status=true）は開始時刻を記録し完了時刻をクリアする。
-     * 終了時（$status=false）は完了時刻を記録する。
+     * あわせて、実行しているプロセスのID・ホスト名・最後に進んだ日時を記録する。
+     * 終了時（$status=false）は完了時刻を記録し、プロセスのIDとホスト名を消す。
      *
      * @param int $id レコードID
      * @param bool $status 実行中フラグ
@@ -151,15 +154,41 @@ class CuStaticConfigsTable extends AppTable
         } else {
             $fields['finished'] = $now;
         }
+        // 列を足すマイグレーションを流す前でも書き出しが止まらないよう、列があるときだけ書く
+        if ($this->hasLockOwnerColumns()) {
+            $fields['pid'] = $status ? getmypid() : null;
+            $fields['hostname'] = $status ? (string) gethostname() : null;
+            $fields['heartbeat'] = $status ? $now : null;
+        }
 
         return (bool) $this->updateAll($fields, ['id' => $id]);
     }
 
     /**
+     * 止まったかの判定に使う列（pid・hostname・heartbeat）があるかどうか
+     *
+     * @return bool
+     */
+    public function hasLockOwnerColumns(): bool
+    {
+        try {
+            $schema = $this->getSchema();
+            return $schema->hasColumn('pid') && $schema->hasColumn('hostname') && $schema->hasColumn('heartbeat');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
      * 書き出しが実行中かどうか
      *
-     * 実行中フラグ（status）が立っていても、開始から `CuStatic.lockTimeout` 秒を超えたものは
-     * 異常終了で取り残されたロック（stale）とみなし、実行中ではないと判定する。
+     * 実行中フラグ（status）が立っていても、次のときは止まっている（stale）とみなし、実行中ではないと判定する。
+     *
+     * - 書き出しを始めたプロセスが、同じサーバの上にもう無いとき（すぐに判定できる）
+     * - 最後に進んでから `CuStatic.staleAfter` 秒たち、かつ開始から `CuStatic.lockTimeout` 秒を超えたとき
+     *
+     * 進み続けている書き出しは、開始から lockTimeout を超えても実行中として扱う（長い全件出力を二重に動かさない）。
+     * プロセスを確かめられないとき（別のサーバで動いている・posix 拡張が無い・列が無い）は、時間だけで判定する。
      * CLI の書き出しと管理画面の実行ボタンで同じ基準を使うため、判定はここにまとめる。
      *
      * @param object $config cu_static_configs のエンティティ
@@ -171,9 +200,44 @@ class CuStaticConfigsTable extends AppTable
         if (empty($config->status)) {
             return false;
         }
+        if ($this->getProcessState($config) === 'dead') {
+            return false;
+        }
+        $now = $now ?? time();
         $lockTimeout = (int) (Configure::read('CuStatic.lockTimeout') ?? 3600);
-        $startedTs = $config->started ? $config->started->getTimestamp() : 0;
-        return $startedTs && (($now ?? time()) - $startedTs) < $lockTimeout;
+        $startedTs = !empty($config->started) ? $config->started->getTimestamp() : 0;
+        if ($startedTs && ($now - $startedTs) < $lockTimeout) {
+            return true;
+        }
+        $staleAfter = (int) (Configure::read('CuStatic.staleAfter') ?? 600);
+        $heartbeatTs = !empty($config->heartbeat) ? $config->heartbeat->getTimestamp() : 0;
+        return $staleAfter > 0 && $heartbeatTs && ($now - $heartbeatTs) < $staleAfter;
+    }
+
+    /**
+     * 書き出しを始めたプロセスが、まだ動いているかどうか
+     *
+     * 同じサーバ（ホスト名が同じ）で、posix 拡張があるときだけ確かめる。
+     * 別のユーザーのプロセスで確かめる権限が無いとき（EPERM）は、動いているとみなす。
+     *
+     * @param object $config cu_static_configs のエンティティ
+     * @return string alive（動いている）/ dead（もう無い）/ unknown（確かめられない）
+     */
+    public function getProcessState(object $config): string
+    {
+        $pid = (int) ($config->pid ?? 0);
+        $hostname = (string) ($config->hostname ?? '');
+        if ($pid <= 0 || $hostname === '' || $hostname !== (string) gethostname()) {
+            return 'unknown';
+        }
+        if (!function_exists('posix_kill')) {
+            return 'unknown';
+        }
+        if (posix_kill($pid, 0)) {
+            return 'alive';
+        }
+        // ESRCH（3）：そのプロセスは無い。EPERM（1）などは、あるが確かめられない
+        return posix_get_last_error() === 3 ? 'dead' : 'alive';
     }
 
     /**

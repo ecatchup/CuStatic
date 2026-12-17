@@ -48,7 +48,7 @@ class CuStaticsController extends CuStaticAppController
             }
 
             // 実行中の判定は CLI（CuStaticService::export()）と共通。
-            // 開始から lockTimeout を超えて止まっている書き出しは、ここから再実行できる
+            // 止まっている書き出し（プロセスがもう無い、または lockTimeout を超えて進んでいない）は、ここから再実行できる
             // （起動した CLI がロックを引き継ぐ）。
             $configsTable = $this->fetchTable('CuStatic.CuStaticConfigs');
             if ($configsTable->isRunning($config)) {
@@ -224,7 +224,7 @@ class CuStaticsController extends CuStaticAppController
             $elapsed = max(0, $endTs - $started->getTimestamp());
         }
 
-        // status は「実行中かどうか」。実行中フラグが立ったまま lockTimeout を超えて止まっているものは
+        // status は「実行中かどうか」。実行中フラグが立ったまま止まっているもの（判定は isStale()）は
         // 実行中として扱わず（0）、stale=1 で画面に「止まっています」と出す。
         $stale = $config && $this->fetchTable('CuStatic.CuStaticConfigs')->isStale($config);
         $result = [
