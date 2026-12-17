@@ -170,16 +170,52 @@ class CuStaticService implements CuStaticServiceInterface
             'baseUrl' => (string) $config->base_url,
             'publicUrl' => rtrim((string) ($config->public_url ?? ''), '/'),
         ];
-        if ($this->CuStaticConfigs->isStale($config)) {
+        $isStale = $this->CuStaticConfigs->isStale($config);
+        if ($isStale) {
             $this->writeLog('[export] 前回ロックが古い（stale）ため奪取して再開します。');
-            $this->getNotifier()->notifyProblem('stale', sprintf(
-                '前回の書き出し（%s 開始）が途中で止まったままでした。この回の%s出力が引き継ぎます。止まった回が全件出力だった場合は、全件出力をやり直してください。',
+        }
+
+        // 最後の全件出力が途中で終わったまま（強制終了・エラー）なら、差分出力の代わりに全件出力をやり直す。
+        // 差分を流すだけでは、全件出力の途中で消えたページが戻らないため
+        $resumeFull = false;
+        if (!$options['all']) {
+            $resume = $this->decideResumeFull($config);
+            $resumeMax = (int) (Configure::read('CuStatic.resumeFullMaxRuns') ?? 3);
+            if ($resume === 'resume') {
+                $resumeFull = true;
+                $options['all'] = true;
+                $this->modeLabel = 'all';
+                $notifyContext['mode'] = 'all';
+                $this->writeLog(sprintf(
+                    '[export] 前回の全件出力が終わっていないため（%s）、差分出力の代わりに全件出力をやり直します。',
+                    $config->full_result === 'running' ? '途中で止まった' : 'エラーで中断した'
+                ));
+            } elseif ($resume === 'gaveup') {
+                // 上限に達した回だけ知らせ、以降は黙って差分出力を続ける
+                $this->CuStaticConfigs->updateFullAttempts($config->id, $resumeMax + 1);
+                $message = sprintf('全件出力を自動で %d 回やり直しても終わらなかったため、やり直しをやめます。原因を確かめて、全件出力を実行してください。', $resumeMax);
+                $this->writeLog('[export] ' . $message);
+                $this->getNotifier()->notifyProblem('error', $message, $notifyContext);
+            }
+        }
+
+        if ($isStale) {
+            $staleMessage = sprintf(
+                '前回の書き出し（%s 開始）が途中で止まったままでした。この回の%s出力が引き継ぎます。',
                 $config->started ? $config->started->format('Y-m-d H:i') : '開始日時不明',
                 $options['all'] ? '全件' : '差分'
-            ), $notifyContext);
+            );
+            if (!$options['all'] && !(Configure::read('CuStatic.resumeInterruptedFull') ?? true)) {
+                $staleMessage .= '止まった回が全件出力だった場合は、全件出力をやり直してください。';
+            }
+            $this->getNotifier()->notifyProblem('stale', $staleMessage, $notifyContext);
         }
 
         $this->CuStaticConfigs->updateStatus($config->id, true);
+        if ($options['all']) {
+            // 最後まで終わらずに落ちたときは running のまま残り、次の差分出力がやり直しに使う
+            $this->CuStaticConfigs->updateFullResult($config->id, 'running');
+        }
         $progress = new CuStaticProgressReporter($this->CuStaticConfigs, $config->id);
         $progress->setTotal(0);
 
@@ -208,6 +244,11 @@ class CuStaticService implements CuStaticServiceInterface
                 // 書き出し元のサイトに届くかを、出力先を空にする前に確かめる
                 // （Web サーバの停止・メンテナンス中に、静的サイトを空にしてしまわないため）
                 $this->assertSourceReachable($baseUrl);
+                // 自動でやり直した回数は、書き出し元に届いて出力先を空にする前に数える
+                // （メンテナンス中に届かず中断した回は数えない。明けたあとにやり直せるように）
+                if ($resumeFull) {
+                    $this->CuStaticConfigs->updateFullAttempts($config->id, (int) ($config->full_attempts ?? 0) + 1);
+                }
                 if (is_dir($exportPath)) {
                     // 破壊的削除の前に、アプリ本体・webroot 等の重要ディレクトリを指していないか検証する
                     $this->assertSafeExportPath($exportPath);
@@ -396,12 +437,45 @@ class CuStaticService implements CuStaticServiceInterface
             } catch (\Throwable $notifyError) {
                 $this->writeLog(sprintf('[notify] 通知できませんでした: %s', $notifyError->getMessage()));
             }
+            if ($options['all']) {
+                try {
+                    $this->CuStaticConfigs->updateFullResult($config->id, 'error');
+                } catch (\Throwable $resultError) {
+                    $this->writeLog(sprintf('[export] 全件出力の結果を記録できませんでした: %s', $resultError->getMessage()));
+                }
+            }
             $this->CuStaticConfigs->updateStatus($config->id, false);
             throw $e;
         }
 
+        if ($options['all']) {
+            // 取得できなかったページが残っても、そのページは次の差分出力へ持ち越すため、全件出力は終わったとみなす
+            $this->CuStaticConfigs->updateFullResult($config->id, 'success', 0);
+        }
         $this->CuStaticConfigs->updateStatus($config->id, false);
         return true;
+    }
+
+    /**
+     * 差分出力の代わりに、全件出力をやり直すかどうか
+     *
+     * @param object $config cu_static_configs のエンティティ
+     * @return string resume（やり直す）/ gaveup（上限に達した。この回で知らせる）/ stopped（上限に達して知らせ済み）/ none（やり直さない）
+     */
+    public function decideResumeFull(object $config): string
+    {
+        if (!(Configure::read('CuStatic.resumeInterruptedFull') ?? true)) {
+            return 'none';
+        }
+        if (!in_array($config->full_result ?? null, ['running', 'error'], true)) {
+            return 'none';
+        }
+        $max = (int) (Configure::read('CuStatic.resumeFullMaxRuns') ?? 3);
+        $attempts = (int) ($config->full_attempts ?? 0);
+        if ($max > 0 && $attempts >= $max) {
+            return $attempts === $max ? 'gaveup' : 'stopped';
+        }
+        return 'resume';
     }
 
     /**

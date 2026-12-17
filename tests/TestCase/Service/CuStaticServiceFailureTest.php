@@ -42,7 +42,7 @@ class CuStaticServiceFailureTest extends BcTestCase
             define('LOG_CU_STATIC', 'cu_static');
         }
         $this->tmp = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'custatic_failure_' . getmypid() . DIRECTORY_SEPARATOR;
-        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck', 'retryFailedPages', 'retryWait'] as $key) {
+        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck', 'retryFailedPages', 'retryWait', 'resumeInterruptedFull', 'resumeFullMaxRuns'] as $key) {
             $this->configBackup[$key] = Configure::read('CuStatic.' . $key);
         }
         Configure::write('CuStatic.httpMaxAttempts', 1);
@@ -337,6 +337,47 @@ class CuStaticServiceFailureTest extends BcTestCase
             $jobs[] = ['url' => self::UNREACHABLE . '/page' . $i, 'path' => $this->tmp . 'page' . $i . '.html', 'publish' => true];
         }
         return $jobs;
+    }
+
+    /**
+     * 最後の全件出力が途中で止まった・エラーで中断したままなら、差分出力の代わりにやり直す
+     */
+    public function testDecideResumeFull(): void
+    {
+        Configure::write('CuStatic.resumeInterruptedFull', true);
+        Configure::write('CuStatic.resumeFullMaxRuns', 3);
+        $service = new CuStaticService();
+        $this->assertSame('resume', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 0]));
+        $this->assertSame('resume', $service->decideResumeFull((object) ['full_result' => 'error', 'full_attempts' => 2]));
+        // 最後まで終わった・まだ記録が無い（列を足す前）ときはやり直さない
+        $this->assertSame('none', $service->decideResumeFull((object) ['full_result' => 'success', 'full_attempts' => 0]));
+        $this->assertSame('none', $service->decideResumeFull((object) ['full_result' => null]));
+        $this->assertSame('none', $service->decideResumeFull((object) []));
+    }
+
+    /**
+     * 上限に達した回だけ知らせ（gaveup）、そのあとはやり直さない（stopped）
+     */
+    public function testDecideResumeFullStopsAtMaxRuns(): void
+    {
+        Configure::write('CuStatic.resumeInterruptedFull', true);
+        Configure::write('CuStatic.resumeFullMaxRuns', 3);
+        $service = new CuStaticService();
+        $this->assertSame('gaveup', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 3]));
+        $this->assertSame('stopped', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 4]));
+        // 0 は上限なし
+        Configure::write('CuStatic.resumeFullMaxRuns', 0);
+        $this->assertSame('resume', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 100]));
+    }
+
+    /**
+     * resumeInterruptedFull を false にすると、やり直さない
+     */
+    public function testDecideResumeFullCanBeDisabled(): void
+    {
+        Configure::write('CuStatic.resumeInterruptedFull', false);
+        $service = new CuStaticService();
+        $this->assertSame('none', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 0]));
     }
 
 }

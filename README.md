@@ -83,6 +83,8 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 | `CuStatic.rootExclude` | `[]` | webroot 直下でコピーしないものの名前（例: `['sitemap.xml']`） |
 | `CuStatic.lockTimeout` | `3600` | 実行ロックの有効期限（秒）。開始からこの秒数を超え、`staleAfter` の間進んでいない実行中フラグは stale として次回実行が奪取。始めたプロセスが同じサーバにもう無ければ待たずに奪取。管理画面の実行ボタンも同じ基準で、止まっている書き出しを再実行できる |
 | `CuStatic.staleAfter` | `600` | 書き出しが進んでいないとみなすまでの秒数。この内に進んでいれば、lockTimeout を超えても実行中として扱う（0 で lockTimeout だけで判定） |
+| `CuStatic.resumeInterruptedFull` | `true` | 最後の全件出力が途中で終わったまま（強制終了・エラー）なら、次の差分出力が代わりに全件出力をやり直す |
+| `CuStatic.resumeFullMaxRuns` | `3` | 全件出力を自動でやり直す回数の上限。書き出し元に届かず中断した回は数えない（0 で上限なし） |
 | `CuStatic.linkStyle` | `html` | 内部リンク・canonical・RSS のURLの書き方。`html` は `/about.html`・`/company/index.html`、`pretty` は `/about`・`/company/`（ページ送りは `/news/index/page-2`）。出力ファイルの配置は同じ。Cloudflare Workers Static Assets・Pages など、拡張子なしのURLで `.html` を返すホスティングでは `pretty` にすると公開URLを動的サイトと同じに保てる |
 | `CuStatic.redirects` | `[]` | 全件出力で、出力先に書き出すリダイレクト（`元のURL => 先のURL`、301）。Cloudflare Workers Static Assets・Pages、Netlify の `_redirects` の形式（1行に「元 先 301」）で書く。`.htaccess` の Redirect・RewriteRule のうち URL が決まっているものを写す。空なら書き出さない。アドオンは `CuStatic.afterExport` で同じファイルに行を足せる |
 | `CuStatic.redirectsFile` | `_redirects` | リダイレクトの一覧のファイル名（出力先の直下） |

@@ -180,6 +180,58 @@ class CuStaticConfigsTable extends AppTable
     }
 
     /**
+     * 全件出力をやり直すための列（full_result・full_attempts）があるかどうか
+     *
+     * @return bool
+     */
+    public function hasFullResultColumns(): bool
+    {
+        try {
+            $schema = $this->getSchema();
+            return $schema->hasColumn('full_result') && $schema->hasColumn('full_attempts');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * 最後の全件出力の結果を記録する
+     *
+     * 列を足すマイグレーションを流す前は何もしない（書き出しは止めない）。
+     *
+     * @param int $id レコードID
+     * @param string $result running / success / error
+     * @param int|null $attempts 自動でやり直した回数（null のときは変えない）
+     * @return bool
+     */
+    public function updateFullResult(int $id, string $result, ?int $attempts = null): bool
+    {
+        if (!$this->hasFullResultColumns()) {
+            return false;
+        }
+        $fields = ['full_result' => $result];
+        if ($attempts !== null) {
+            $fields['full_attempts'] = $attempts;
+        }
+        return (bool) $this->updateAll($fields, ['id' => $id]);
+    }
+
+    /**
+     * 自動でやり直した回数を記録する
+     *
+     * @param int $id レコードID
+     * @param int $attempts 回数
+     * @return bool
+     */
+    public function updateFullAttempts(int $id, int $attempts): bool
+    {
+        if (!$this->hasFullResultColumns()) {
+            return false;
+        }
+        return (bool) $this->updateAll(['full_attempts' => $attempts], ['id' => $id]);
+    }
+
+    /**
      * 書き出しが実行中かどうか
      *
      * 実行中フラグ（status）が立っていても、次のときは止まっている（stale）とみなし、実行中ではないと判定する。
