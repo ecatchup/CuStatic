@@ -156,6 +156,28 @@ class CuStaticServiceStagingTest extends BcTestCase
     }
 
     /**
+     * 取得できなかったページの公開中のものを残せなければ、同期せずに止める（出力先から何も消さない）
+     */
+    public function testPublishStagingStopsWhenFailedPageCannotBeKept(): void
+    {
+        $this->makeFile($this->export . 'about.html', 'old about');
+        $this->makeFile($this->export . 'other.html', 'other');
+        $this->makeFile($this->staging . 'index.html', 'top');
+        // 写す先がフォルダになっていて、写せない
+        mkdir($this->staging . 'about.html');
+
+        try {
+            (new CuStaticService())->publishStaging($this->staging, $this->export, [$this->staging . 'about.html']);
+            $this->fail('例外が投げられませんでした');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('同期せずに中断しました', $e->getMessage());
+        }
+        $this->assertSame('old about', file_get_contents($this->export . 'about.html'));
+        $this->assertSame('other', file_get_contents($this->export . 'other.html'));
+        $this->assertFileDoesNotExist($this->export . 'index.html');
+    }
+
+    /**
      * webroot 直下のコピーで、作業用のフォルダに作るときの出力先も除く
      */
     public function testCopyRootFilesSkipsGivenPaths(): void

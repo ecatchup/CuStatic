@@ -124,6 +124,16 @@ class CuStaticService implements CuStaticServiceInterface
     protected array $failedPaths = [];
 
     /**
+     * アセットのコピーに失敗したか
+     *
+     * 作業用のフォルダに作る全件出力では、欠けたまま出力先へ同期すると公開中のファイルを消してしまうため、
+     * 失敗したら同期せずに中断する。
+     *
+     * @var bool
+     */
+    protected bool $copyFailed = false;
+
+    /**
      * Constructor
      */
     public function __construct()
@@ -229,6 +239,7 @@ class CuStaticService implements CuStaticServiceInterface
             $notifyContext['baseUrl'] = $baseUrl;
             $deleteCount = 0;
             $this->failedPaths = [];
+            $this->copyFailed = false;
 
             $this->writeLog(sprintf('[export][%s] 開始 exportPath=%s baseUrl=%s', $this->modeLabel, $exportPath, $baseUrl));
 
@@ -268,6 +279,11 @@ class CuStaticService implements CuStaticServiceInterface
                 }
                 if (!is_dir($buildPath)) {
                     mkdir($buildPath, 0777, true);
+                }
+                if ($buildPath !== $exportPath) {
+                    // 書き込めないまま作って同期すると、公開中のファイルを消してしまうため、先に確かめる
+                    // （cron と管理画面で実行するユーザーが違い、前の回が作ったフォルダに書けないなど）
+                    $this->assertWritable($buildPath);
                 }
                 // 静的アセットをコピー（対象サイトのテーマ + テーマ梱包プラグイン + 設定プラグイン）
                 $themes = $this->getTargetThemes($siteIds);
@@ -371,6 +387,9 @@ class CuStaticService implements CuStaticServiceInterface
 
             // 作業用のフォルダに作った全件出力を出力先へ同期し、以降はパスを出力先のものとして扱う
             if ($buildPath !== $exportPath) {
+                if ($this->copyFailed) {
+                    throw new RuntimeException('アセットを作業用のフォルダへコピーできなかったため、出力先へ同期せずに中断しました（公開中の中身はそのままです）。');
+                }
                 $this->publishStaging($buildPath, $exportPath, $this->failedPaths);
                 $jobs = array_map(fn($job) => ['path' => $this->rebasePath((string) $job['path'], $buildPath, $exportPath)] + $job, $jobs);
                 $this->failedPaths = array_map(fn($path) => $this->rebasePath((string) $path, $buildPath, $exportPath), $this->failedPaths);
@@ -1323,7 +1342,10 @@ class CuStaticService implements CuStaticServiceInterface
                 }
                 $this->copyDirectory($src . DIRECTORY_SEPARATOR, $exportPath . $name . DIRECTORY_SEPARATOR, $rsyncCommand);
             } elseif (is_file($src)) {
-                copy($src, $exportPath . $name);
+                if (!copy($src, $exportPath . $name)) {
+                    $this->copyFailed = true;
+                    $this->writeLog('[copyRootFiles] コピーできませんでした: ' . $exportPath . $name);
+                }
             } else {
                 continue;
             }
@@ -2368,10 +2390,14 @@ class CuStaticService implements CuStaticServiceInterface
         }
 
         if ($rsyncCommand !== '') {
-            $cmd = sprintf('%s %s %s', escapeshellcmd($rsyncCommand), escapeshellarg($src), escapeshellarg($dst));
+            $cmd = sprintf('%s %s %s 2>&1', escapeshellcmd($rsyncCommand), escapeshellarg($src), escapeshellarg($dst));
             exec($cmd, $output, $resultCode);
             if ($resultCode !== 0) {
-                $this->writeLog('[copyDirectory] rsyncエラー: ' . implode("\n", $output));
+                // 24 はコピー中にコピー元のファイルが消えただけ（アップロードの差し替えなど）なので、失敗に数えない
+                if ($resultCode !== 24) {
+                    $this->copyFailed = true;
+                }
+                $this->writeLog(sprintf('[copyDirectory] rsyncエラー（exit=%d）: %s', $resultCode, implode("\n", $output)));
             }
             return -1;
         }
@@ -2401,6 +2427,9 @@ class CuStaticService implements CuStaticServiceInterface
                 }
                 if (copy($item->getPathname(), $target)) {
                     $copied++;
+                } else {
+                    $this->copyFailed = true;
+                    $this->writeLog('[copyDirectory] コピーできませんでした: ' . $target);
                 }
             }
         }
@@ -2437,6 +2466,21 @@ class CuStaticService implements CuStaticServiceInterface
         } elseif ($copied > 0) {
             $this->writeLog(sprintf('[syncUploadFiles] files を同期しました（コピー %d 件）', $copied));
         }
+    }
+
+    /**
+     * フォルダに書き込めるかを確かめる（書けなければ例外）
+     *
+     * @param string $path 末尾の区切り文字つき
+     * @return void
+     */
+    private function assertWritable(string $path): void
+    {
+        $probe = $path . '.cu_static_write_test';
+        if (!is_dir($path) || @file_put_contents($probe, '') === false) {
+            throw new RuntimeException('作業用のフォルダ（CuStatic.stagingPath）に書き込めないため、中断しました（出力先には触れていません）。持ち主・権限を確かめてください: ' . $path);
+        }
+        @unlink($probe);
     }
 
     /**
@@ -2515,10 +2559,12 @@ class CuStaticService implements CuStaticServiceInterface
             if (!is_dir(dirname($failedPath))) {
                 mkdir(dirname($failedPath), 0777, true);
             }
-            if (copy($current, $failedPath)) {
-                touch($failedPath, (int) filemtime($current));
-                $kept++;
+            if (!@copy($current, $failedPath)) {
+                // 残せないまま同期すると、そのページを公開中から消してしまう
+                throw new RuntimeException('取得できなかったページの公開中のものを、作業用のフォルダへ写せませんでした（出力先へ同期せずに中断しました）: ' . $failedPath);
             }
+            touch($failedPath, (int) filemtime($current));
+            $kept++;
         }
         if ($kept) {
             $this->writeLog(sprintf('[export][%s] 取得できなかったページ %d 件は、公開中のものを残します', $this->modeLabel, $kept));
@@ -2561,7 +2607,7 @@ class CuStaticService implements CuStaticServiceInterface
             }
             // 書きかけのファイルを公開しないよう、同じフォルダに別名で書いてから名前を変える
             $temp = dirname($target) . DIRECTORY_SEPARATOR . '.cu_static_sync_' . basename($target);
-            if (!copy($item->getPathname(), $temp)) {
+            if (!@copy($item->getPathname(), $temp)) {
                 throw new RuntimeException('出力先へ写せませんでした: ' . $target);
             }
             touch($temp, $item->getMTime());
