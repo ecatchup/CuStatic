@@ -238,6 +238,9 @@ class CuStaticService implements CuStaticServiceInterface
             $diffExpireIds = [];
             $diffItemPaths = [];
             $carriedJobs = [];
+            // ページ・アセットを書く場所。全件出力で作業用のフォルダ（CuStatic.stagingPath）を使うときは、
+            // そこに作ってから最後に出力先へ同期する（書いている間も、公開中の中身を前のまま残すため）
+            $buildPath = $exportPath;
 
             if ($options['all']) {
                 // 全件モード: 出力先を初期化し、アセットをコピー
@@ -249,24 +252,29 @@ class CuStaticService implements CuStaticServiceInterface
                 if ($resumeFull) {
                     $this->CuStaticConfigs->updateFullAttempts($config->id, (int) ($config->full_attempts ?? 0) + 1);
                 }
-                if (is_dir($exportPath)) {
+                $stagingPath = $this->getStagingPath($exportPath);
+                if ($stagingPath !== '') {
+                    $buildPath = $stagingPath;
+                    $this->writeLog(sprintf('[export][%s] 作業用のフォルダに作り、終わったら出力先へ同期します: %s', $this->modeLabel, $buildPath));
+                }
+                if (is_dir($buildPath)) {
                     // 破壊的削除の前に、アプリ本体・webroot 等の重要ディレクトリを指していないか検証する
-                    $this->assertSafeExportPath($exportPath);
+                    $this->assertSafeExportPath($buildPath);
                     // 件数の多いサイトでは時間がかかるため、始める前にログを出す（管理画面のログ表示で進み具合が分かるように）
-                    $this->writeLog(sprintf('[export][%s] 出力先を空にしています…', $this->modeLabel));
+                    $this->writeLog(sprintf('[export][%s] %sを空にしています…', $this->modeLabel, $buildPath === $exportPath ? '出力先' : '作業用のフォルダ'));
                     // 出力先そのものは消さずに中身だけを消す。
                     // 消して作り直すと、サーバで付けた持ち主・グループ・既定の ACL・SELinux のラベルが外れる
-                    $this->deleteDirectory($exportPath, true);
+                    $this->deleteDirectory($buildPath, true);
                 }
-                if (!is_dir($exportPath)) {
-                    mkdir($exportPath, 0777, true);
+                if (!is_dir($buildPath)) {
+                    mkdir($buildPath, 0777, true);
                 }
                 // 静的アセットをコピー（対象サイトのテーマ + テーマ梱包プラグイン + 設定プラグイン）
                 $themes = $this->getTargetThemes($siteIds);
-                $this->copyAssets($exportPath, $themes);
-                $this->writeRedirects($exportPath);
+                $this->copyAssets($buildPath, $themes, [$exportPath]);
+                $this->writeRedirects($buildPath);
 
-                $jobs = $this->buildJobs($siteIds, $targetConfig, $exportPath, $baseUrl);
+                $jobs = $this->buildJobs($siteIds, $targetConfig, $buildPath, $baseUrl);
             } else {
                 // 差分モード: キューから再生成ジョブと削除対象を計画。
                 // テーマ・プラグインの webroot（CSS/JS 等）はデプロイ時にしか変わらないため
@@ -320,8 +328,9 @@ class CuStaticService implements CuStaticServiceInterface
             // jobs（ArrayObject）への追記で書き出しジョブを追加できる。
             // ジョブの形: ['url' => 取得URL, 'path' => 出力先絶対パス, 'publish' => bool]
             $jobsObject = new \ArrayObject($jobs);
+            // 作業用のフォルダを使う全件出力では、作業用のフォルダのパスを渡す（アドオンが足すページもそこに書く）
             $this->dispatchEvent('CuStatic.beforeExport', [
-                'exportPath' => $exportPath,
+                'exportPath' => $buildPath,
                 'mode' => $this->modeLabel,
                 'siteIds' => $siteIds,
                 'config' => $config,
@@ -358,6 +367,13 @@ class CuStaticService implements CuStaticServiceInterface
             $failedCount = count($this->failedPaths);
             if ($failedCount) {
                 $this->writeLog(sprintf('[export][%s] 取得に失敗したページ=%d 件', $this->modeLabel, $failedCount));
+            }
+
+            // 作業用のフォルダに作った全件出力を出力先へ同期し、以降はパスを出力先のものとして扱う
+            if ($buildPath !== $exportPath) {
+                $this->publishStaging($buildPath, $exportPath, $this->failedPaths);
+                $jobs = array_map(fn($job) => ['path' => $this->rebasePath((string) $job['path'], $buildPath, $exportPath)] + $job, $jobs);
+                $this->failedPaths = array_map(fn($path) => $this->rebasePath((string) $path, $buildPath, $exportPath), $this->failedPaths);
             }
 
             // 取得できなかったページを、次の差分出力へ持ち越す。
@@ -1207,9 +1223,10 @@ class CuStaticService implements CuStaticServiceInterface
      *
      * @param string $exportPath 出力先フォルダパス
      * @param array $themes 対象テーマ名の配列
+     * @param array $skipPaths webroot 直下のコピーで、ほかに除くフォルダ（作業用のフォルダに作るときの出力先）
      * @return void
      */
-    public function copyAssets(string $exportPath, array $themes = []): void
+    public function copyAssets(string $exportPath, array $themes = [], array $skipPaths = []): void
     {
         $baseDir = rtrim(Configure::read('App.www_root') ?? WWW_ROOT, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
         $rsyncCommand = Configure::read('CuStatic.rsyncCommand') ?? '';
@@ -1249,7 +1266,7 @@ class CuStaticService implements CuStaticServiceInterface
 
         // webroot 直下のファイル・フォルダ（favicon・robots.txt 等）
         if (Configure::read('CuStatic.copyRootFiles') ?? true) {
-            $copied = $this->copyRootFiles($baseDir, $exportPath);
+            $copied = $this->copyRootFiles($baseDir, $exportPath, $skipPaths);
             if ($copied) {
                 $this->writeLog('[copyAssets] webroot 直下: ' . implode(', ', $copied));
             }
@@ -1269,16 +1286,20 @@ class CuStaticService implements CuStaticServiceInterface
      *
      * @param string $wwwRoot webroot のパス（末尾の区切り文字つき）
      * @param string $exportPath 出力先フォルダパス（末尾の区切り文字つき）
+     * @param array $skipPaths ほかに除くフォルダ（作業用のフォルダに作るときの出力先）
      * @return array<int, string> コピーした名前
      */
-    public function copyRootFiles(string $wwwRoot, string $exportPath): array
+    public function copyRootFiles(string $wwwRoot, string $exportPath, array $skipPaths = []): array
     {
         $exclude = array_merge(
             ['css', 'js', 'img', 'files', 'web.config'],
             array_map(fn($name) => \Cake\Utility\Inflector::underscore($name), \Cake\Core\Plugin::loaded()),
             (array) (Configure::read('CuStatic.rootExclude') ?? [])
         );
-        $exportReal = realpath($exportPath) ?: rtrim($exportPath, DIRECTORY_SEPARATOR);
+        $skipReals = [];
+        foreach (array_merge([$exportPath], $skipPaths) as $skipPath) {
+            $skipReals[] = realpath((string) $skipPath) ?: rtrim((string) $skipPath, DIRECTORY_SEPARATOR);
+        }
         $rsyncCommand = Configure::read('CuStatic.rsyncCommand') ?? '';
 
         $copied = [];
@@ -1295,8 +1316,10 @@ class CuStaticService implements CuStaticServiceInterface
             if (is_dir($src)) {
                 $srcReal = realpath($src) ?: $src;
                 // 出力先が webroot の中にあるとき、出力先そのもの・出力先を含むフォルダはコピーしない
-                if (str_starts_with($exportReal . DIRECTORY_SEPARATOR, $srcReal . DIRECTORY_SEPARATOR)) {
-                    continue;
+                foreach ($skipReals as $skipReal) {
+                    if (str_starts_with($skipReal . DIRECTORY_SEPARATOR, $srcReal . DIRECTORY_SEPARATOR)) {
+                        continue 2;
+                    }
                 }
                 $this->copyDirectory($src . DIRECTORY_SEPARATOR, $exportPath . $name . DIRECTORY_SEPARATOR, $rsyncCommand);
             } elseif (is_file($src)) {
@@ -2414,6 +2437,159 @@ class CuStaticService implements CuStaticServiceInterface
         } elseif ($copied > 0) {
             $this->writeLog(sprintf('[syncUploadFiles] files を同期しました（コピー %d 件）', $copied));
         }
+    }
+
+    /**
+     * 全件出力を作る作業用のフォルダを返す（使わないときは空文字）
+     *
+     * 出力先と同じ・出力先の中・出力先を含むフォルダは、同期で中身を消し合うため使えない。
+     *
+     * @param string $exportPath 出力先（末尾の区切り文字つき）
+     * @return string 末尾の区切り文字つき
+     */
+    public function getStagingPath(string $exportPath): string
+    {
+        $stagingPath = trim((string) (Configure::read('CuStatic.stagingPath') ?? ''));
+        if ($stagingPath === '') {
+            return '';
+        }
+        $stagingPath = rtrim($stagingPath, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        $staging = $this->normalizePath($stagingPath);
+        $export = $this->normalizePath($exportPath);
+        if (str_starts_with($staging, $export) || str_starts_with($export, $staging)) {
+            throw new RuntimeException('作業用のフォルダ（CuStatic.stagingPath）に、出力先と同じ・出力先の中・出力先を含むフォルダは指定できません: ' . $stagingPath);
+        }
+        return $stagingPath;
+    }
+
+    /**
+     * パスを比べられる形にする（実在すれば実パス。末尾の区切り文字つき）
+     *
+     * @param string $path
+     * @return string
+     */
+    private function normalizePath(string $path): string
+    {
+        $real = realpath($path);
+        return rtrim($real !== false ? $real : $path, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+    }
+
+    /**
+     * 作業用のフォルダのパスを、出力先のパスに置き換える
+     *
+     * @param string $path
+     * @param string $from 作業用のフォルダ（末尾の区切り文字つき）
+     * @param string $to 出力先（末尾の区切り文字つき）
+     * @return string
+     */
+    private function rebasePath(string $path, string $from, string $to): string
+    {
+        return str_starts_with($path, $from) ? $to . substr($path, strlen($from)) : $path;
+    }
+
+    /**
+     * 作業用のフォルダに作った全件出力を、出力先へ同期する
+     *
+     * 出力先のフォルダ自体は作り直さない（持ち主・グループ・既定の ACL・SELinux のラベルを保つ）。
+     * 中身が変わったファイルを写し（いったん別名で書いてから名前を変える）、作業用のフォルダに無いものを消す。
+     * 取得できなかったページは、公開中のものを残す。終わったら作業用のフォルダを空にする。
+     *
+     * @param string $stagingPath 作業用のフォルダ（末尾の区切り文字つき）
+     * @param string $exportPath 出力先（末尾の区切り文字つき）
+     * @param array $failedPaths 取得できなかったページ（作業用のフォルダのパス）
+     * @return void
+     */
+    public function publishStaging(string $stagingPath, string $exportPath, array $failedPaths = []): void
+    {
+        $this->writeLog(sprintf('[export][%s] 出力先へ同期しています…', $this->modeLabel));
+        $started = microtime(true);
+
+        // 取得できなかったページは、公開中のものを作業用のフォルダへ写して残す（同期で消さないため）
+        $kept = 0;
+        foreach ($failedPaths as $failedPath) {
+            $failedPath = (string) $failedPath;
+            $current = $this->rebasePath($failedPath, $stagingPath, $exportPath);
+            if ($current === $failedPath || is_file($failedPath) || !is_file($current)) {
+                continue;
+            }
+            if (!is_dir(dirname($failedPath))) {
+                mkdir(dirname($failedPath), 0777, true);
+            }
+            if (copy($current, $failedPath)) {
+                touch($failedPath, (int) filemtime($current));
+                $kept++;
+            }
+        }
+        if ($kept) {
+            $this->writeLog(sprintf('[export][%s] 取得できなかったページ %d 件は、公開中のものを残します', $this->modeLabel, $kept));
+        }
+
+        if (!is_dir($exportPath)) {
+            mkdir($exportPath, 0777, true);
+        }
+        $this->assertSafeExportPath($exportPath);
+
+        // 写す（中身が変わったものだけ）
+        $copied = 0;
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($stagingPath, \RecursiveDirectoryIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::SELF_FIRST
+        );
+        foreach ($iterator as $item) {
+            $relative = substr($item->getPathname(), strlen($stagingPath));
+            $target = $exportPath . $relative;
+            if ($item->isDir() && !$item->isLink()) {
+                if (is_file($target) || is_link($target)) {
+                    unlink($target);
+                }
+                if (!is_dir($target)) {
+                    mkdir($target, 0777, true);
+                }
+                continue;
+            }
+            if (is_dir($target) && !is_link($target)) {
+                $this->deleteDirectory($target);
+            }
+            // 中身が同じなら写さない（作業用のフォルダは毎回作り直すため、更新日時では比べられない。
+            // 変わらないファイルの更新日時を保つと、rsync・git・CDN へのデプロイで余計に送らずに済む）
+            if (
+                is_file($target)
+                && filesize($target) === $item->getSize()
+                && hash_file('md5', $target) === hash_file('md5', $item->getPathname())
+            ) {
+                continue;
+            }
+            // 書きかけのファイルを公開しないよう、同じフォルダに別名で書いてから名前を変える
+            $temp = dirname($target) . DIRECTORY_SEPARATOR . '.cu_static_sync_' . basename($target);
+            if (!copy($item->getPathname(), $temp)) {
+                throw new RuntimeException('出力先へ写せませんでした: ' . $target);
+            }
+            touch($temp, $item->getMTime());
+            if (!rename($temp, $target)) {
+                @unlink($temp);
+                throw new RuntimeException('出力先へ写せませんでした: ' . $target);
+            }
+            $copied++;
+        }
+
+        // 作業用のフォルダに無いものを消す
+        $deleted = 0;
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($exportPath, \RecursiveDirectoryIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($iterator as $item) {
+            $relative = substr($item->getPathname(), strlen($exportPath));
+            $source = $stagingPath . $relative;
+            if (file_exists($source) || is_link($source)) {
+                continue;
+            }
+            ($item->isDir() && !$item->isLink()) ? rmdir($item->getPathname()) : unlink($item->getPathname());
+            $deleted++;
+        }
+
+        $this->deleteDirectory($stagingPath, true);
+        $this->writeLog(sprintf('[export][%s] 出力先へ同期しました（写した %d 件 / 消した %d 件、%d 秒）', $this->modeLabel, $copied, $deleted, (int) round(microtime(true) - $started)));
     }
 
     /**

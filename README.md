@@ -87,6 +87,7 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 | `CuStatic.resumeFullMaxRuns` | `3` | 全件出力を自動でやり直す回数の上限。書き出し元に届かず中断した回は数えない（0 で上限なし） |
 | `CuStatic.statusRetryAttempts` | `3` | 書き出しを終えて実行中の状態を戻すとき、DB へ書けなければつなぎ直して試す回数。それでも戻せなければ、止まった書き出しとして次の回が引き継ぐ |
 | `CuStatic.statusRetryWait` | `5` | 上の試し直しの間隔（秒） |
+| `CuStatic.stagingPath` | `''` | 全件出力を作る作業用のフォルダ（例: `TMP . 'cu_static_build'`）。指定すると、ここに作ってから出力先へ同期する（変わったファイルを写し、無くなったファイルを消す）。書いている間や途中で落ちたときも、公開中の中身は前のまま残る。作業用のフォルダの分だけディスクが要る。空なら出力先に直接作る |
 | `CuStatic.linkStyle` | `html` | 内部リンク・canonical・RSS のURLの書き方。`html` は `/about.html`・`/company/index.html`、`pretty` は `/about`・`/company/`（ページ送りは `/news/index/page-2`）。出力ファイルの配置は同じ。Cloudflare Workers Static Assets・Pages など、拡張子なしのURLで `.html` を返すホスティングでは `pretty` にすると公開URLを動的サイトと同じに保てる |
 | `CuStatic.redirects` | `[]` | 全件出力で、出力先に書き出すリダイレクト（`元のURL => 先のURL`、301）。Cloudflare Workers Static Assets・Pages、Netlify の `_redirects` の形式（1行に「元 先 301」）で書く。`.htaccess` の Redirect・RewriteRule のうち URL が決まっているものを写す。空なら書き出さない。アドオンは `CuStatic.afterExport` で同じファイルに行を足せる |
 | `CuStatic.redirectsFile` | `_redirects` | リダイレクトの一覧のファイル名（出力先の直下） |
