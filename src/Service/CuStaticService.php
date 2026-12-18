@@ -437,23 +437,59 @@ class CuStaticService implements CuStaticServiceInterface
             } catch (\Throwable $notifyError) {
                 $this->writeLog(sprintf('[notify] 通知できませんでした: %s', $notifyError->getMessage()));
             }
-            if ($options['all']) {
-                try {
-                    $this->CuStaticConfigs->updateFullResult($config->id, 'error');
-                } catch (\Throwable $resultError) {
-                    $this->writeLog(sprintf('[export] 全件出力の結果を記録できませんでした: %s', $resultError->getMessage()));
-                }
+            try {
+                $this->finishStatus((int) $config->id, $options['all'] ? 'error' : null);
+            } catch (\Throwable $statusError) {
+                // 戻せなくても、止まった書き出しとして次の回が引き継ぐ。ここでは元のエラーを返す
+                $this->writeLog(sprintf('[export] 実行中の状態を戻せませんでした: %s', $statusError->getMessage()));
             }
-            $this->CuStaticConfigs->updateStatus($config->id, false);
             throw $e;
         }
 
-        if ($options['all']) {
-            // 取得できなかったページが残っても、そのページは次の差分出力へ持ち越すため、全件出力は終わったとみなす
-            $this->CuStaticConfigs->updateFullResult($config->id, 'success', 0);
-        }
-        $this->CuStaticConfigs->updateStatus($config->id, false);
+        // 取得できなかったページが残っても、そのページは次の差分出力へ持ち越すため、全件出力は終わったとみなす
+        $this->finishStatus((int) $config->id, $options['all'] ? 'success' : null);
         return true;
+    }
+
+    /**
+     * 書き出しを終えたときに、実行中の状態を戻す（全件出力ならその結果も記録する）
+     *
+     * DB が一時的に止まっていると書き込みが失敗するため、つなぎ直して
+     * CuStatic.statusRetryAttempts 回まで試す。それでも失敗したら例外を投げる。
+     *
+     * @param int $id cu_static_configs のID
+     * @param string|null $fullResult 全件出力の結果（success / error）。差分出力は null
+     * @return void
+     */
+    public function finishStatus(int $id, ?string $fullResult = null): void
+    {
+        $maxAttempts = max(1, (int) (Configure::read('CuStatic.statusRetryAttempts') ?? 3));
+        $wait = max(0, (int) (Configure::read('CuStatic.statusRetryWait') ?? 5));
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                if ($fullResult !== null) {
+                    $this->CuStaticConfigs->updateFullResult($id, $fullResult, $fullResult === 'success' ? 0 : null);
+                }
+                $this->CuStaticConfigs->updateStatus($id, false);
+                if ($attempt > 1) {
+                    $this->writeLog(sprintf('[export] %d 回目で実行中の状態を戻しました。', $attempt));
+                }
+                return;
+            } catch (\Throwable $e) {
+                if ($attempt >= $maxAttempts) {
+                    throw $e;
+                }
+                $this->writeLog(sprintf('[export] 実行中の状態を戻せませんでした（%d 回目）。%d 秒後に DB へつなぎ直して試します: %s', $attempt, $wait, $e->getMessage()));
+                if ($wait) {
+                    sleep($wait);
+                }
+                try {
+                    // 切れた接続を捨て、次の書き込みでつなぎ直させる
+                    $this->CuStaticConfigs->getConnection()->getDriver()->disconnect();
+                } catch (\Throwable $disconnectError) {
+                }
+            }
+        }
     }
 
     /**

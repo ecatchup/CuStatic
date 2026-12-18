@@ -11,6 +11,9 @@ namespace CuStatic\Test\TestCase\Service;
 
 use BaserCore\TestSuite\BcTestCase;
 use Cake\Core\Configure;
+use Cake\Datasource\ConnectionManager;
+use Cake\ORM\TableRegistry;
+use CuStatic\Model\Table\CuStaticConfigsTable;
 use CuStatic\Service\CuStaticService;
 use RuntimeException;
 
@@ -42,7 +45,7 @@ class CuStaticServiceFailureTest extends BcTestCase
             define('LOG_CU_STATIC', 'cu_static');
         }
         $this->tmp = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'custatic_failure_' . getmypid() . DIRECTORY_SEPARATOR;
-        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck', 'retryFailedPages', 'retryWait', 'resumeInterruptedFull', 'resumeFullMaxRuns'] as $key) {
+        foreach (['httpMaxAttempts', 'abortAfterConsecutiveFailures', 'preflightCheck', 'retryFailedPages', 'retryWait', 'resumeInterruptedFull', 'resumeFullMaxRuns', 'statusRetryAttempts', 'statusRetryWait'] as $key) {
             $this->configBackup[$key] = Configure::read('CuStatic.' . $key);
         }
         Configure::write('CuStatic.httpMaxAttempts', 1);
@@ -378,6 +381,70 @@ class CuStaticServiceFailureTest extends BcTestCase
         Configure::write('CuStatic.resumeInterruptedFull', false);
         $service = new CuStaticService();
         $this->assertSame('none', $service->decideResumeFull((object) ['full_result' => 'running', 'full_attempts' => 0]));
+    }
+
+    /**
+     * 実行中の状態を戻せなければ、つなぎ直して試し、何回目かで戻せればそれで終える
+     */
+    public function testFinishStatusRetriesUntilWritten(): void
+    {
+        Configure::write('CuStatic.statusRetryAttempts', 3);
+        Configure::write('CuStatic.statusRetryWait', 0);
+        $table = $this->useFailingConfigsTable(2);
+        (new CuStaticService())->finishStatus(1, 'success');
+        $this->assertSame(3, $table->statusCalls);
+        $this->assertSame([['success', 0], ['success', 0], ['success', 0]], $table->resultCalls);
+    }
+
+    /**
+     * 上限まで試しても戻せなければ、例外を投げる（差分出力は全件出力の結果を書かない）
+     */
+    public function testFinishStatusGivesUpAfterMaxAttempts(): void
+    {
+        Configure::write('CuStatic.statusRetryAttempts', 2);
+        Configure::write('CuStatic.statusRetryWait', 0);
+        $table = $this->useFailingConfigsTable(99);
+        try {
+            (new CuStaticService())->finishStatus(1);
+            $this->fail('例外が投げられませんでした');
+        } catch (RuntimeException $e) {
+            $this->assertSame('DB に書けません', $e->getMessage());
+        }
+        $this->assertSame(2, $table->statusCalls);
+        $this->assertSame([], $table->resultCalls);
+    }
+
+    /**
+     * 最初の $failures 回だけ updateStatus が失敗する CuStaticConfigs を使わせる
+     *
+     * @param int $failures 失敗させる回数
+     * @return CuStaticConfigsTable
+     */
+    private function useFailingConfigsTable(int $failures): CuStaticConfigsTable
+    {
+        $table = new class (['alias' => 'CuStaticConfigs', 'table' => 'cu_static_configs', 'connection' => ConnectionManager::get('test')]) extends CuStaticConfigsTable {
+            public int $failures = 0;
+            public int $statusCalls = 0;
+            public array $resultCalls = [];
+
+            public function updateStatus(int $id, bool $status): bool
+            {
+                $this->statusCalls++;
+                if ($this->statusCalls <= $this->failures) {
+                    throw new RuntimeException('DB に書けません');
+                }
+                return true;
+            }
+
+            public function updateFullResult(int $id, string $result, ?int $attempts = null): bool
+            {
+                $this->resultCalls[] = [$result, $attempts];
+                return true;
+            }
+        };
+        $table->failures = $failures;
+        TableRegistry::getTableLocator()->set('CuStatic.CuStaticConfigs', $table);
+        return $table;
     }
 
 }
