@@ -12,6 +12,7 @@ namespace CuStatic\Test\TestCase\Service;
 use BaserCore\TestSuite\BcTestCase;
 use Cake\Core\Configure;
 use CuStatic\Service\CuStaticCommandRunner;
+use CuStatic\Service\CuStaticProgressReporter;
 
 /**
  * CuStaticCommandRunnerTest
@@ -135,6 +136,30 @@ class CuStaticCommandRunnerTest extends BcTestCase
         ]);
         $this->assertFalse($results[0]['success']);
         $this->assertTrue($results[1]['skipped']);
+    }
+
+    /**
+     * 進捗を記録できない（DB が止まっている等）ときも、残りのコマンドは実行する
+     */
+    public function testRunAllContinuesWhenProgressFails(): void
+    {
+        $table = \Cake\ORM\TableRegistry::getTableLocator()->get('CuStatic.CuStaticConfigs');
+        $progress = new class($table, 1) extends CuStaticProgressReporter {
+            public int $calls = 0;
+            protected function flush(): void
+            {
+                $this->calls++;
+                throw new \RuntimeException('SQLSTATE[HY000] [2002] Connection refused');
+            }
+        };
+        $results = $this->Runner->runAll($this->context(), $progress, ['echo first', 'echo second', 'echo third']);
+        $this->assertCount(3, $results);
+        foreach ($results as $result) {
+            $this->assertTrue($result['success']);
+        }
+        $this->assertSame('third', trim($results[2]['stdout']));
+        // 最初に失敗したあとは、止まった DB へつなぎにいかない
+        $this->assertSame(1, $progress->calls);
     }
 
     /**

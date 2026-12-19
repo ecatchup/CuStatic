@@ -149,9 +149,7 @@ class CuStaticCommandRunner
             return [];
         }
 
-        if ($progress) {
-            $progress->reserve(count($targets));
-        }
+        $this->updateProgress($progress, fn($p) => $p->reserve(count($targets)));
 
         $exportPath = rtrim((string) ($context['exportPath'] ?? ''), DIRECTORY_SEPARATOR);
         $env = [
@@ -169,22 +167,42 @@ class CuStaticCommandRunner
             if ($stopped) {
                 $this->log('info', sprintf('[' . $this->logTag . '] 前のコマンドが失敗したため実行しません: %s', $command['label']));
                 $results[] = ['label' => $command['label'], 'skipped' => true];
-                if ($progress) {
-                    $progress->advance();
-                }
+                $this->updateProgress($progress, fn($p) => $p->advance());
                 continue;
             }
 
             $result = $this->run($command, $env, $exportPath);
             $results[] = $result;
-            if ($progress) {
-                $progress->advance();
-            }
+            $this->updateProgress($progress, fn($p) => $p->advance());
             if (!$result['success'] && $command['stopOnError']) {
                 $stopped = true;
             }
         }
         return $results;
+    }
+
+    /**
+     * 進捗バーを更新する
+     *
+     * 進捗は DB に書くため、DB が止まっていると例外になる。進捗が書けなくても残りのコマンド
+     * （デプロイ等、DB を使わないもの）は実行したいので、例外はログに記録するだけにし、
+     * 以降はこの回の進捗の更新をやめる（止まった DB へ毎回つなぎにいかないため）。
+     *
+     * @param CuStaticProgressReporter|null $progress 参照で受け取り、失敗したら null にする
+     * @param callable $update 進捗クラスを受け取って更新する処理
+     * @return void
+     */
+    private function updateProgress(?CuStaticProgressReporter &$progress, callable $update): void
+    {
+        if (!$progress) {
+            return;
+        }
+        try {
+            $update($progress);
+        } catch (\Throwable $e) {
+            $this->log('warning', sprintf('[' . $this->logTag . '] 進捗を記録できないため、この回の進捗の更新をやめます（コマンドは続けて実行します）: %s', $e->getMessage()));
+            $progress = null;
+        }
     }
 
     /**
