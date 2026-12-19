@@ -101,6 +101,20 @@ class CuStaticService implements CuStaticServiceInterface
     protected string $rewriteToUrl = '';
 
     /**
+     * 出力内容のルート相対のパスで、公開URLのパスへ置き換える取得元のベースパス（サブフォルダ設置の /sub 等）
+     *
+     * @var array<int, string>
+     */
+    protected array $rewriteFromPaths = [];
+
+    /**
+     * 置き換え先の公開URLのパス（ルートなら空文字）
+     *
+     * @var string
+     */
+    protected string $rewriteToPath = '';
+
+    /**
      * 書き出し後コマンドの実行クラス（テストで差し替え可能）
      *
      * @var CuStaticCommandRunner|null
@@ -937,6 +951,8 @@ class CuStaticService implements CuStaticServiceInterface
      *  1. 揮発値の正規化（html / rss / xml）
      *  2. 内部URLの静的URL化（html: <a href>・canonical・og:url / rss・xml: <link>・<guid>）
      *  3. 取得元URL → 公開URL の置き換え（html / rss / xml。public_url 設定時のみ）
+     *     取得元と公開URLでパスが違う（サブフォルダ設置の取得元をルートで公開する等）ときは、
+     *     ルート相対のパス（/sub/… → /…）も置き換える
      *  4. CuStatic.filterHtml イベント（html のみ）
      * 2 は取得元ホストで内部リンクを判定するため、3 より前に行う必要がある。
      *
@@ -964,6 +980,9 @@ class CuStaticService implements CuStaticServiceInterface
 
         if ($this->rewriteToUrl !== '') {
             $content = CuStaticUtil::replaceOrigins($content, $this->rewriteFromUrls, $this->rewriteToUrl);
+            if ($this->rewriteFromPaths) {
+                $content = CuStaticUtil::replaceBasePaths($content, $this->rewriteFromPaths, $this->rewriteToPath);
+            }
         }
 
         if ($extension === 'html') {
@@ -998,10 +1017,23 @@ class CuStaticService implements CuStaticServiceInterface
         if ($publicUrl === '' || !(Configure::read('CuStatic.rewritePublicUrl') ?? true)) {
             $this->rewriteFromUrls = [];
             $this->rewriteToUrl = '';
+            $this->rewriteFromPaths = [];
+            $this->rewriteToPath = '';
             return;
         }
         $this->rewriteFromUrls = $this->getRewriteFromUrls($baseUrl);
         $this->rewriteToUrl = $publicUrl;
+
+        // 取得元のベースパス（サブフォルダ設置の /sub 等）が公開URLのパスと違うときは、
+        // ルート相対のリンク・画像等のパスも置き換える（出力ファイルはベースパスを含まない位置に置くため）
+        $this->rewriteToPath = rtrim((string) (parse_url($publicUrl, PHP_URL_PATH) ?? ''), '/');
+        $this->rewriteFromPaths = [];
+        foreach ($this->rewriteFromUrls as $url) {
+            $path = rtrim((string) (parse_url($url, PHP_URL_PATH) ?? ''), '/');
+            if ($path !== '' && $path !== $this->rewriteToPath && !in_array($path, $this->rewriteFromPaths, true)) {
+                $this->rewriteFromPaths[] = $path;
+            }
+        }
     }
 
     /**

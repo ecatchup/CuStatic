@@ -86,6 +86,38 @@ class CuStaticServiceConvertContentTest extends BcTestCase
     }
 
     /**
+     * サブフォルダ設置の取得元をルートで公開する: フルURLとルート相対のパスの両方から /sub を外す
+     */
+    public function testConvertHtmlFromSubfolder(): void
+    {
+        $this->CuStaticService->configureUrlRewrite('http://localhost/sub', 'https://www.example.com');
+        $html = '<link href="http://localhost/sub/news/archives/2" rel="canonical">'
+            . '<link href="/sub/css/style.css" rel="stylesheet">'
+            . '<a href="/sub/about">about</a><img src="/sub/img/logo.png">';
+        $expected = '<link href="https://www.example.com/news/archives/2.html" rel="canonical">'
+            . '<link href="/css/style.css" rel="stylesheet">'
+            . '<a href="/about.html">about</a><img src="/img/logo.png">';
+        $this->assertSame(
+            $expected,
+            $this->CuStaticService->convertContent($html, 'http://localhost/sub/news/archives/2', '/tmp/x/news/archives/2.html')
+        );
+
+        // 公開URLも同じサブフォルダなら、ルート相対のパスはそのまま
+        $this->CuStaticService->configureUrlRewrite('http://localhost/sub', 'https://www.example.com/sub/');
+        $this->assertSame(
+            '<a href="/sub/about.html">about</a>',
+            $this->CuStaticService->convertContent('<a href="/sub/about">about</a>', 'http://localhost/sub/', '/tmp/x/index.html')
+        );
+
+        // 公開URLが未設定なら置き換えない（従来どおり）
+        $this->CuStaticService->configureUrlRewrite('http://localhost/sub', '');
+        $this->assertSame(
+            '<a href="/sub/about.html">about</a>',
+            $this->CuStaticService->convertContent('<a href="/sub/about">about</a>', 'http://localhost/sub/', '/tmp/x/index.html')
+        );
+    }
+
+    /**
      * RSS: 記事URLの .html 化と公開URLへの置き換え（enclosure の乱数クエリも除去）
      */
     public function testConvertRss(): void

@@ -370,6 +370,60 @@ class CuStaticUtil
     }
 
     /**
+     * 出力内容のルート相対のパスの先頭にある取得元のベースパスを、公開URLのパスへ置き換える
+     *
+     * サブフォルダ（/sub/）に設置した取得元をルートで公開するとき等に使う。
+     * フルURLは replaceOrigins() がパスごと置き換えるが、ルート相対の /sub/… は残るため、ここで揃える。
+     * 対象は次の位置にあるパスだけで、本文の文字列は置き換えない。
+     *   - 属性値の先頭（href="/sub/…"・src・action・data-baseUrl="/sub" 等）
+     *   - CSS の url(/sub/…)
+     *   - srcset の各候補の先頭
+     * ベースパスの直後が区切り文字（/ ? # 引用符 空白 ) 等）または末尾の場合のみ置換し、/subway 等は置き換えない。
+     *
+     * @param string $content
+     * @param array<int, string> $fromPaths 取得元のベースパス（例: /sub。末尾スラッシュなし）
+     * @param string $toPath 公開URLのパス（ルートなら空文字。末尾スラッシュなし）
+     * @return string
+     */
+    public static function replaceBasePaths(string $content, array $fromPaths, string $toPath): string
+    {
+        $toPath = rtrim($toPath, '/');
+        $paths = [];
+        foreach ($fromPaths as $path) {
+            $path = rtrim((string) $path, '/');
+            if ($path !== '' && $path !== $toPath) {
+                $paths[] = $path;
+            }
+        }
+        if ($content === '' || !$paths) {
+            return $content;
+        }
+        // 長いパスを先に試す（/a/b と /a の両方がある場合）
+        usort($paths, fn($a, $b) => strlen($b) <=> strlen($a));
+        $alt = implode('|', array_map(fn($p) => preg_quote($p, '~'), $paths));
+        $boundary = '(?=[/?#"\'\s),]|$)';
+
+        // srcset は候補ごとに置き換える（先頭の候補は属性値の先頭として下で置き換わる）
+        $content = (string) preg_replace_callback(
+            '~(\bsrcset\s*=\s*)(["\'])(.*?)\2~is',
+            fn($m) => $m[1] . $m[2] . preg_replace('~(,\s*)(?:' . $alt . ')' . $boundary . '~', '$1' . str_replace('$', '\\$', $toPath), $m[3]) . $m[2],
+            $content
+        );
+
+        return (string) preg_replace_callback(
+            '~(=\s*["\']|\burl\(\s*["\']?)(?:' . $alt . ')(?=([/?#"\'\s),]|$))~i',
+            function ($m) use ($toPath) {
+                // ルートで公開するとき、/sub?x・/sub#x は /?x・/#x にする（?x だけだと今のページを指すため）
+                if ($toPath === '' && in_array($m[2] ?? '', ['?', '#'], true)) {
+                    return $m[1] . '/';
+                }
+                return $m[1] . $toPath;
+            },
+            $content
+        );
+    }
+
+    /**
      * URL をスキームと「ホスト[:ポート][/パス]」（末尾スラッシュなし）に分解する
      *
      * @param string $url

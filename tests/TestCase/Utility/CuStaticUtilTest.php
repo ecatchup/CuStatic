@@ -350,6 +350,40 @@ class CuStaticUtilTest extends BcTestCase
     }
 
     /**
+     * ルート相対のパスの先頭にある取得元のベースパスを、公開URLのパスへ置き換える
+     */
+    public function testReplaceBasePaths(): void
+    {
+        $html = '<a href="/sub/news/index.html">a</a>'
+            . '<img src="/sub/img/a.png" srcset="/sub/img/a.png 1x, /sub/img/a@2x.png 2x">'
+            . '<form action="/sub/search?q=1"></form>'
+            . '<script data-baseUrl="/sub"></script>'
+            . '<div style="background:url(\'/sub/img/bg.png\')"></div>'
+            . '<a href="/sub#top">t</a>'
+            . '<a href="/subway/">x</a><a href="/other/sub/">y</a><p>/sub/ の説明</p>';
+        // ルートで公開する
+        $this->assertSame(
+            '<a href="/news/index.html">a</a>'
+            . '<img src="/img/a.png" srcset="/img/a.png 1x, /img/a@2x.png 2x">'
+            . '<form action="/search?q=1"></form>'
+            . '<script data-baseUrl=""></script>'
+            . '<div style="background:url(\'/img/bg.png\')"></div>'
+            . '<a href="/#top">t</a>'
+            . '<a href="/subway/">x</a><a href="/other/sub/">y</a><p>/sub/ の説明</p>',
+            CuStaticUtil::replaceBasePaths($html, ['/sub'], '')
+        );
+        // 別のパスで公開する
+        $this->assertSame(
+            '<a href="/site/news/">a</a><script data-baseUrl="/site"></script>',
+            CuStaticUtil::replaceBasePaths('<a href="/sub/news/">a</a><script data-baseUrl="/sub"></script>', ['/sub/'], '/site/')
+        );
+        // 取得元と公開URLのパスが同じ、取得元がルートなら置き換えない
+        $same = '<a href="/sub/news/">a</a>';
+        $this->assertSame($same, CuStaticUtil::replaceBasePaths($same, ['/sub'], '/sub'));
+        $this->assertSame($same, CuStaticUtil::replaceBasePaths($same, [], ''));
+    }
+
+    /**
      * canonical・og:url の拡張子なしURLを .html 付きへ変換する（ホストは保持）
      */
     public function testConvertHeadUrls(): void

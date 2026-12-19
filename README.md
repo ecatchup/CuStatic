@@ -51,6 +51,7 @@ CuStatic は、baserCMS で作成した Web サイト内のページを **静的
 - 内部リンク（`<a href>`）は静的ファイルのパス（`/about` → `/about.html`、`/news/` → `/news/index.html`）へ変換します。
 - canonical・`og:url`・RSS の `<link>` / `<guid>` の記事URLは、絶対URLのまま `.html` 付きのURLへ変換します（末尾 `/` のURLはそのまま）。
 - 「公開URL」を設定すると、取得元のURL（ベースURL・サイトURL）を公開URLへ置き換えます。`https://` / `http://`・プロトコル相対（`//host`）・JSON エスケープ（`https:\/\/host`）の表記に対応します。
+- 取得元と公開URLでパスが違うとき（サブフォルダ `/sub/` に設置したサイトをルートで公開するなど）は、ルート相対のリンク・画像などのパス（`/sub/about.html` → `/about.html`）も置き換えます。
 
 ※ 動的なコンテンツ（メールフォーム、サイト内検索など）には非対応です。
 必要な場合は外部サービスで対応してください。
