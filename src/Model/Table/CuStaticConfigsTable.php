@@ -304,4 +304,29 @@ class CuStaticConfigsTable extends AppTable
         return !empty($config->status) && !$this->isRunning($config, $now);
     }
 
+    /**
+     * 差分出力の代わりに、全件出力をやり直すかどうか
+     *
+     * 最後の全件出力が途中で終わったまま（強制終了・エラー）なら、差分出力の代わりに全件出力をやり直す。
+     * CLI（CuStaticService::export()）と管理画面の表示で共通に使う。
+     *
+     * @param object $config cu_static_configs のエンティティ
+     * @return string resume（やり直す）/ gaveup（上限に達した。この回で知らせる）/ stopped（上限に達して知らせ済み）/ none（やり直さない）
+     */
+    public function decideResumeFull(object $config): string
+    {
+        if (!(Configure::read('CuStatic.resumeInterruptedFull') ?? true)) {
+            return 'none';
+        }
+        if (!in_array($config->full_result ?? null, ['running', 'error'], true)) {
+            return 'none';
+        }
+        $max = (int) (Configure::read('CuStatic.resumeFullMaxRuns') ?? 3);
+        $attempts = (int) ($config->full_attempts ?? 0);
+        if ($max > 0 && $attempts >= $max) {
+            return $attempts === $max ? 'gaveup' : 'stopped';
+        }
+        return 'resume';
+    }
+
 }

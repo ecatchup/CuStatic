@@ -90,8 +90,13 @@ class CuStaticsController extends CuStaticAppController
                 Log::write('error', sprintf('[export] バックグラウンド起動に失敗しました (exit=%d): %s', $execCode, implode("\n", $execOutput)), ['scope' => ['cu_static']]);
             }
 
-            $label = $mode === 'diff' ? '差分出力' : '静的HTML出力';
-            $this->BcMessage->setSuccess($label . 'を開始しました。ログで進捗を確認してください。');
+            if ($mode === 'diff' && $configsTable->decideResumeFull($config) === 'resume') {
+                // 前回の全件出力が途中で終わっているときは、CLI が差分出力の代わりに全件出力をやり直す
+                $this->BcMessage->setSuccess('前回の全件出力が途中で終わっているため、差分出力の代わりに全件出力を開始しました。ログで進捗を確認してください。');
+            } else {
+                $label = $mode === 'diff' ? '差分出力' : '静的HTML出力';
+                $this->BcMessage->setSuccess($label . 'を開始しました。ログで進捗を確認してください。');
+            }
             // exec=1 はリダイレクト先で「起動中…」を即時表示するためのフラグ。
             // バックグラウンドの CLI が status=1 を立てるまで数秒かかるため、
             // これが無いと進捗表示が出るまで無反応に見える。

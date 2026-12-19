@@ -549,18 +549,8 @@ class CuStaticService implements CuStaticServiceInterface
      */
     public function decideResumeFull(object $config): string
     {
-        if (!(Configure::read('CuStatic.resumeInterruptedFull') ?? true)) {
-            return 'none';
-        }
-        if (!in_array($config->full_result ?? null, ['running', 'error'], true)) {
-            return 'none';
-        }
-        $max = (int) (Configure::read('CuStatic.resumeFullMaxRuns') ?? 3);
-        $attempts = (int) ($config->full_attempts ?? 0);
-        if ($max > 0 && $attempts >= $max) {
-            return $attempts === $max ? 'gaveup' : 'stopped';
-        }
-        return 'resume';
+        // 管理画面の表示と同じ判定にするため、テーブルクラスにまとめている
+        return $this->CuStaticConfigs->decideResumeFull($config);
     }
 
     /**
